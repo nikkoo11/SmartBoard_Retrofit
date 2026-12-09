@@ -148,8 +148,8 @@ export const api = {
   captureCommands: (params = '') => request(`/device/capture-commands/${params}`),
   claimCaptureCommand: (commandId, tabId) =>
     request(`/device/capture-commands/${commandId}/claim/`, { method: 'POST', body: { tab_id: tabId } }),
-  completeCaptureCommand: (commandId, captureId) =>
-    request(`/device/capture-commands/${commandId}/complete/`, { method: 'POST', body: { capture_id: captureId } }),
+  completeCaptureCommand: (commandId, captureId, tabId) =>
+    request(`/device/capture-commands/${commandId}/complete/`, { method: 'POST', body: { capture_id: captureId, tab_id: tabId } }),
   failCaptureCommand: (commandId, errorMessage) =>
     request(`/device/capture-commands/${commandId}/fail/`, { method: 'POST', body: { error_message: errorMessage } }),
   // Notifications (authenticated user's own notifications only)

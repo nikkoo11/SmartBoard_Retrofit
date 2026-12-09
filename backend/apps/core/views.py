@@ -26,7 +26,7 @@ from django.contrib.auth.decorators import login_required
 from datetime import timedelta
 from django.views.decorators.csrf import csrf_protect, ensure_csrf_cookie
 from django.http import FileResponse, JsonResponse
-from django.db import transaction
+from django.db import DatabaseError, transaction
 from django.db.models import F, Q
 import logging
 import os
@@ -35,11 +35,15 @@ import cv2
 from .models import Course, CourseMeeting, LessonSession, Capture, PdfDocument, CameraState, CaptureCommand, ProcessingTask, StudentProfile, TeacherProfile, Notification, SectionEnrollmentCode
 from .serializers import (CourseSerializer, CourseMeetingSerializer, LessonSessionSerializer,
                           CaptureSerializer, PdfDocumentSerializer, NotificationSerializer)
-from .pdf_service import build_session_pdf, build_capture_pdf
+from .pdf_service import archive_session_pdf, build_capture_pdf
 from .ocr_service import run_ocr, run_gemini_ocr, _sanitize_error
 from .cleaning_service import clean_for_ocr, clean_board_image, find_text_region
 from .processing_service import process_session_automatically, retry_session_processing, SessionProcessingError
-from .tasks import enqueue_process_session, enqueue_retry_session
+from .tasks import (
+    enqueue_process_session,
+    enqueue_retry_session,
+    ensure_capture_ocr_task,
+)
 from rest_framework.exceptions import PermissionDenied
 from .permissions import (IsAdminRole, IsAdminOrReadOnly, IsAdminOrTeacherRole,
                           OwnedQuerysetMixin, can_access_session, role_of, is_admin, is_student)
@@ -252,20 +256,7 @@ class LessonSessionViewSet(OwnedQuerysetMixin, viewsets.ModelViewSet):
     @action(detail=True, methods=['post'], url_path='generate-pdf')
     def generate_pdf(self, request, pk=None):
         session = self.get_object()
-        if session.captures.count() == 0:
-            return Response({'detail': 'This session has no captures yet.'}, status=status.HTTP_400_BAD_REQUEST)
-        pdf_bytes = build_session_pdf(session)
-        if not pdf_bytes:
-            return Response({'detail': 'PDF generation failed.'}, status=status.HTTP_500_INTERNAL_SERVER_ERROR)
-        with transaction.atomic():
-            locked_session = LessonSession.objects.select_for_update().get(pk=session.pk)
-            pdf_doc = PdfDocument.objects.filter(session=locked_session).order_by('-created_at').first()
-            created = pdf_doc is None
-            if created:
-                pdf_doc = PdfDocument(session=locked_session)
-            filename = 'session_%s.pdf' % locked_session.id
-            pdf_doc.file.save(filename, ContentFile(pdf_bytes), save=False)
-            pdf_doc.save()
+        pdf_doc, created = archive_session_pdf(session)
         serializer = PdfDocumentSerializer(pdf_doc, context={'request': request})
         return Response(serializer.data, status=status.HTTP_201_CREATED if created else status.HTTP_200_OK)
 
@@ -340,59 +331,70 @@ class CaptureViewSet(OwnedQuerysetMixin, viewsets.ModelViewSet):
         command_id = serializer.validated_data.get('command_id')
         tab_id = serializer.validated_data.get('tab_id')
 
-        if command_id is not None:
+        try:
             with transaction.atomic():
-                try:
-                    command = CaptureCommand.objects.select_for_update().get(pk=command_id)
-                except CaptureCommand.DoesNotExist:
-                    return Response({'detail': 'Command not found.'},
-                                    status=status.HTTP_404_NOT_FOUND)
+                if command_id is not None:
+                    try:
+                        command = CaptureCommand.objects.select_for_update().get(pk=command_id)
+                    except CaptureCommand.DoesNotExist:
+                        return Response({'detail': 'Command not found.'},
+                                        status=status.HTTP_404_NOT_FOUND)
 
-                session = serializer.validated_data.get('session')
-                if command.session_id != session.pk:
-                    return Response({'detail': 'Command does not belong to this session.'},
-                                    status=status.HTTP_400_BAD_REQUEST)
+                    session = serializer.validated_data.get('session')
+                    if command.session_id != session.pk:
+                        return Response({'detail': 'Command does not belong to this session.'},
+                                        status=status.HTTP_400_BAD_REQUEST)
 
-                if command.claimed_by and command.claimed_by != tab_id:
-                    return Response({'detail': 'Command claimed by another tab.'},
-                                    status=status.HTTP_403_FORBIDDEN)
+                    if command.claimed_by and command.claimed_by != tab_id:
+                        return Response({'detail': 'Command claimed by another tab.'},
+                                        status=status.HTTP_403_FORBIDDEN)
 
-                if command.status == 'completed':
+                    if command.status == 'completed':
+                        existing = Capture.objects.filter(capture_command_id=command_id).first()
+                        if existing:
+                            if settings.OCR_UPLOAD_TRIGGER_ENABLED:
+                                ensure_capture_ocr_task(existing)
+                            return Response(self.get_serializer(existing).data, status=status.HTTP_200_OK)
+                        return Response({'detail': 'Command already completed but no capture found.'},
+                                        status=status.HTTP_409_CONFLICT)
+
+                    # Idempotent retry: existing Capture already linked to this command.
                     existing = Capture.objects.filter(capture_command_id=command_id).first()
                     if existing:
+                        if command.status != 'completed':
+                            command.status = 'completed'
+                            command.save(update_fields=['status'])
+                        if settings.OCR_UPLOAD_TRIGGER_ENABLED:
+                            ensure_capture_ocr_task(existing)
                         return Response(self.get_serializer(existing).data, status=status.HTTP_200_OK)
-                    return Response({'detail': 'Command already completed but no capture found.'},
-                                    status=status.HTTP_409_CONFLICT)
 
-                # Idempotent retry: existing Capture already linked to this command
-                existing = Capture.objects.filter(capture_command_id=command_id).first()
-                if existing:
-                    # Mark command completed if not already (recovery for lost
-                    # acknowledgment after successful upload)
-                    if command.status != 'completed':
-                        command.status = 'completed'
-                        command.save(update_fields=['status'])
-                    return Response(self.get_serializer(existing).data, status=status.HTTP_200_OK)
+                    # Claim if pending. The row lock remains held through persistence.
+                    if command.status == 'pending':
+                        command.status = 'processing'
+                        command.claimed_by = tab_id
+                        command.claimed_at = timezone.now()
+                        command.claim_expires_at = timezone.now() + timedelta(minutes=5)
+                        command.save(update_fields=['status', 'claimed_by', 'claimed_at', 'claim_expires_at'])
 
-                # Claim if pending
-                if command.status == 'pending':
-                    command.status = 'processing'
-                    command.claimed_by = tab_id
-                    command.claimed_at = timezone.now()
-                    command.claim_expires_at = timezone.now() + timedelta(minutes=5)
-                    command.save(update_fields=['status', 'claimed_by', 'claimed_at', 'claim_expires_at'])
+                self.perform_create(serializer)
+        except (DatabaseError, OSError) as exc:
+            logger.error('Capture upload persistence failed (%s)', type(exc).__name__)
+            return Response(
+                {'detail': 'Capture and OCR task could not be saved.'},
+                status=status.HTTP_503_SERVICE_UNAVAILABLE,
+            )
 
-        # Capture creation (atomic for both command-based and manual uploads)
-        with transaction.atomic():
-            self.perform_create(serializer)
         headers = self.get_success_headers(serializer.data)
         return Response(serializer.data, status=status.HTTP_201_CREATED, headers=headers)
 
     def perform_create(self, serializer):
         self._check_session_access(serializer)
-        capture = serializer.save()
+        save_kwargs = {}
+        if settings.OCR_UPLOAD_TRIGGER_ENABLED:
+            save_kwargs['upload_accepted_at'] = timezone.now()
+        capture = serializer.save(**save_kwargs)
 
-        # Link Capture to its originating CaptureCommand for idempotency
+        # Link Capture to its originating CaptureCommand for idempotency.
         command_id = serializer.validated_data.get('command_id')
         if command_id:
             try:
@@ -402,6 +404,9 @@ class CaptureViewSet(OwnedQuerysetMixin, viewsets.ModelViewSet):
             except CaptureCommand.DoesNotExist:
                 pass
 
+        if settings.OCR_UPLOAD_TRIGGER_ENABLED:
+            ensure_capture_ocr_task(capture)
+
         return capture
     filter_backends = [DjangoFilterBackend]
     filterset_fields = ['session']
@@ -409,6 +414,8 @@ class CaptureViewSet(OwnedQuerysetMixin, viewsets.ModelViewSet):
     @action(detail=True, methods=['post'], url_path='clean')
     def clean(self, request, pk=None):
         capture = self.get_object()
+        if settings.OCR_UPLOAD_TRIGGER_ENABLED:
+            return Response({'detail': 'Capture processing is managed by the OCR worker.'}, status=409)
         if not capture.image:
             capture.status = 'failed'
             capture.error_message = 'Capture has no image file.'
@@ -448,7 +455,8 @@ class CaptureViewSet(OwnedQuerysetMixin, viewsets.ModelViewSet):
         capture.status = 'done'
         from django.utils import timezone
         capture.processed_at = timezone.now()
-        capture.save()
+        capture.save(update_fields=['cleaned_image', 'clean_ms', 'status', 'processed_at'])
+        capture.refresh_from_db()
         serializer = CaptureSerializer(capture, context={'request': request})
         data = serializer.data
         data['cropped'] = bool(result.get('cropped')) if isinstance(result, dict) else False
@@ -479,6 +487,8 @@ class CaptureViewSet(OwnedQuerysetMixin, viewsets.ModelViewSet):
     @action(detail=True, methods=['post'], url_path='ocr')
     def ocr(self, request, pk=None):
         capture = self.get_object()
+        if settings.OCR_UPLOAD_TRIGGER_ENABLED:
+            return Response({'detail': 'Capture processing is managed by the OCR worker.'}, status=409)
         capture.status = 'processing'
         capture.error_message = ''
         capture.save(update_fields=['status', 'error_message'])
@@ -553,10 +563,20 @@ class CaptureViewSet(OwnedQuerysetMixin, viewsets.ModelViewSet):
                 )
 
             elapsed_ms = int((time.time() - start_gemini) * 1000)
-            if save and result['text'].strip():
-                capture.extracted_text = result['text']
-                capture.save()
-            saved = bool(save and result['text'].strip())
+            from django.utils import timezone
+            with transaction.atomic():
+                locked = Capture.objects.select_for_update().get(pk=capture.id)
+                saved = False
+                if save and result['text'].strip() and not locked.text_reviewed:
+                    locked.extracted_text = result['text']
+                    saved = True
+                if not locked.original_extracted_text and result['text'].strip():
+                    locked.original_extracted_text = result['text']
+                locked.status = 'done'
+                locked.ocr_engine = result.get('engine', 'gemini')
+                locked.processed_at = timezone.now()
+                locked.error_message = ''
+                locked.save()
             payload = {
                 'source': source,
                 'psm': None,
@@ -576,12 +596,6 @@ class CaptureViewSet(OwnedQuerysetMixin, viewsets.ModelViewSet):
             }
             if not result['text'].strip():
                 payload['detail'] = 'No text was detected.'
-            capture.status = 'done'
-            capture.ocr_engine = result.get('engine', 'gemini')
-            from django.utils import timezone
-            capture.processed_at = timezone.now()
-            capture.error_message = ''
-            capture.save()
             return Response(payload, status=status.HTTP_200_OK)
         try:
             if source == 'original':
@@ -625,24 +639,93 @@ class CaptureViewSet(OwnedQuerysetMixin, viewsets.ModelViewSet):
             capture.error_message = str(exc)[:500]
             capture.save(update_fields=['status', 'ocr_engine', 'error_message'])
             return Response({'detail': str(exc)}, status=status.HTTP_500_INTERNAL_SERVER_ERROR)
-        if save and result['text'].strip():
-            capture.extracted_text = result['text']
-            capture.save()
-        saved = bool(save and result['text'].strip())
+        from django.utils import timezone
+        with transaction.atomic():
+            locked = Capture.objects.select_for_update().get(pk=capture.id)
+            saved = False
+            if save and result['text'].strip() and not locked.text_reviewed:
+                locked.extracted_text = result['text']
+                saved = True
+            if not locked.original_extracted_text and result['text'].strip():
+                locked.original_extracted_text = result['text']
+            locked.status = 'done'
+            locked.ocr_engine = result.get('engine', 'tesseract')
+            locked.processed_at = timezone.now()
+            locked.error_message = ''
+            locked.save()
         payload = {'source': source, 'psm': psm, 'filter': filt, 'text': result['text'], 'confidence': result['confidence'], 'ms': result['ms'], 'saved': saved, 'cropped': cropped, 'min_conf': min_conf, 'chars': len(result['text']), 'words_dropped': result.get('words_dropped', 0), 'lines_kept': result.get('lines_kept', 0), 'lines_dropped': result.get('lines_dropped', 0)}
         if not result['text'].strip():
             payload['detail'] = 'No text was detected.'
-        capture.status = 'done'
-        capture.ocr_engine = result.get('engine', 'tesseract')
-        from django.utils import timezone
-        capture.processed_at = timezone.now()
-        capture.error_message = ''
-        capture.save()
         return Response(payload, status=status.HTTP_200_OK)
 
     @action(detail=True, methods=['post'], url_path='retry-gemini')
     def retry_gemini(self, request, *args, **kwargs):
         capture = self.get_object()
+        if settings.OCR_UPLOAD_TRIGGER_ENABLED:
+            MAX_CAPTURE_OCR_RETRIES = 3
+            with transaction.atomic():
+                locked_capture = Capture.objects.select_for_update().get(pk=capture.pk)
+                task = ProcessingTask.objects.select_for_update().filter(
+                    capture_id=locked_capture.pk,
+                    task_type='ocr_capture',
+                ).first()
+                if task is None:
+                    return Response(
+                        {'detail': 'No OCR task exists for this capture.'},
+                        status=status.HTTP_409_CONFLICT,
+                    )
+                if task.status in ('pending', 'running'):
+                    return Response(
+                        {'detail': 'Capture OCR task is already pending or running.'},
+                        status=status.HTTP_409_CONFLICT,
+                    )
+                if task.status != 'failed' or locked_capture.status != 'failed':
+                    return Response(
+                        {'detail': 'Only failed captures can be retried.'},
+                        status=status.HTTP_409_CONFLICT,
+                    )
+                if (task.retry_count or 0) >= MAX_CAPTURE_OCR_RETRIES:
+                    return Response(
+                        {'detail': 'Maximum retry attempts reached for this capture.'},
+                        status=status.HTTP_409_CONFLICT,
+                    )
+
+                task.status = 'pending'
+                task.stage = 'queued'
+                task.progress = 0
+                task.stage_detail = ''
+                task.error_message = ''
+                task.error_summary = ''
+                task.started_at = None
+                task.gemini_started_at = None
+                task.gemini_finished_at = None
+                task.result_saved_at = None
+                task.completed_at = None
+                task.retry_count = (task.retry_count or 0) + 1
+                task.save(update_fields=[
+                    'status', 'stage', 'progress', 'stage_detail',
+                    'error_message', 'error_summary', 'started_at',
+                    'gemini_started_at', 'gemini_finished_at',
+                    'result_saved_at', 'completed_at', 'retry_count',
+                ])
+
+                locked_capture.status = 'queued'
+                locked_capture.ocr_engine = 'gemini'
+                locked_capture.error_message = ''
+                locked_capture.save(update_fields=['status', 'ocr_engine', 'error_message'])
+
+            return Response(
+                {
+                    'queued': True,
+                    'capture_id': locked_capture.pk,
+                    'task_id': task.pk,
+                    'status': locked_capture.status,
+                    'task_status': task.status,
+                    'retry_count': task.retry_count,
+                },
+                status=status.HTTP_202_ACCEPTED,
+            )
+
         if capture.status != 'failed':
             return Response(
                 {'detail': 'Only failed captures can be retried.'},
@@ -862,8 +945,22 @@ def device_capture(request):
     ok, error = _validate_jpeg_upload(file_obj)
     if not ok:
         return Response({'detail': error}, status=status.HTTP_400_BAD_REQUEST)
-    capture = Capture(session=session, image=file_obj)
-    capture.save()
+
+    try:
+        with transaction.atomic():
+            capture = Capture(session=session, image=file_obj)
+            if settings.OCR_UPLOAD_TRIGGER_ENABLED:
+                capture.upload_accepted_at = timezone.now()
+            capture.save()
+            if settings.OCR_UPLOAD_TRIGGER_ENABLED:
+                ensure_capture_ocr_task(capture)
+    except (DatabaseError, OSError) as exc:
+        logger.error('Device Capture upload persistence failed (%s)', type(exc).__name__)
+        return Response(
+            {'detail': 'Capture and OCR task could not be saved.'},
+            status=status.HTTP_503_SERVICE_UNAVAILABLE,
+        )
+
     return Response({
         'capture_id': capture.id,
         'session_id': session.id,
@@ -874,6 +971,7 @@ def device_capture(request):
 @api_view(['POST'])
 @permission_classes([AllowAny])
 @throttle_classes([DeviceEndSessionThrottle])
+@transaction.atomic
 def device_end_session(request):
     """Long-press on the camera ends the armed session and triggers automatic processing."""
     if not _device_token_ok(request):
@@ -883,6 +981,7 @@ def device_end_session(request):
     if session is None:
         return Response({'detail': 'No session is armed.'},
                         status=status.HTTP_409_CONFLICT)
+    session = LessonSession.objects.select_for_update().get(pk=session.pk)
     # Only allow ending if session is actively capturing
     if session.status != 'capturing':
         return Response({
@@ -892,15 +991,28 @@ def device_end_session(request):
     _clear_camera_state(state)
     session.status = 'processing'
     session.ended_at = timezone.now()
-    session.processing_status = 'pending'
     session.processing_error = ''
     session.processing_started_at = timezone.now()
     session.retry_count = 0
-    session.save(update_fields=['status', 'ended_at', 'processing_status', 'processing_error', 'processing_started_at', 'retry_count'])
-    
-    # Enqueue background processing task
-    enqueue_process_session(session.id)
-    
+
+    if settings.OCR_UPLOAD_TRIGGER_ENABLED:
+        # Upload-triggered Gemini worker handles each Capture asynchronously;
+        # do not queue legacy session-wide Tesseract OCR.
+        session.processing_status = 'pending' if session.processing_tasks.filter(
+            task_type='ocr_capture', capture__isnull=False, status__in=['pending', 'running'],
+        ).exists() else 'awaiting_review'
+        session.save(update_fields=[
+            'status', 'ended_at', 'processing_status',
+            'processing_error', 'processing_started_at', 'retry_count',
+        ])
+    else:
+        session.processing_status = 'pending'
+        session.save(update_fields=[
+            'status', 'ended_at', 'processing_status',
+            'processing_error', 'processing_started_at', 'retry_count',
+        ])
+        enqueue_process_session(session.id)
+
     return Response({
         'ended': True,
         'session_id': session.id,
@@ -1005,6 +1117,7 @@ def device_capture_commands(request):
 
 @api_view(['POST'])
 @permission_classes([IsAuthenticated])
+@transaction.atomic
 def device_capture_command_claim(request, command_id):
     """Atomically claim a pending capture command for this browser tab.
 
@@ -1019,10 +1132,7 @@ def device_capture_command_claim(request, command_id):
                         status=status.HTTP_400_BAD_REQUEST)
 
     try:
-        with transaction.atomic():
-            command = (CaptureCommand.objects
-                       .select_for_update()
-                       .get(pk=command_id))
+        command = CaptureCommand.objects.select_for_update().get(pk=command_id)
     except CaptureCommand.DoesNotExist:
         return Response({'detail': 'Command not found.'},
                         status=status.HTTP_404_NOT_FOUND)
@@ -1080,6 +1190,7 @@ def device_capture_command_claim(request, command_id):
 
 @api_view(['POST'])
 @permission_classes([IsAuthenticated])
+@transaction.atomic
 def device_capture_command_complete(request, command_id):
     """Mark a claimed command as completed, linking it to the saved Capture.
 
@@ -1093,10 +1204,7 @@ def device_capture_command_complete(request, command_id):
                         status=status.HTTP_400_BAD_REQUEST)
 
     try:
-        with transaction.atomic():
-            command = (CaptureCommand.objects
-                       .select_for_update()
-                       .get(pk=command_id))
+        command = CaptureCommand.objects.select_for_update().get(pk=command_id)
     except CaptureCommand.DoesNotExist:
         return Response({'detail': 'Command not found.'},
                         status=status.HTTP_404_NOT_FOUND)
@@ -1105,20 +1213,19 @@ def device_capture_command_complete(request, command_id):
         return Response({'detail': 'Not your session.'},
                         status=status.HTTP_403_FORBIDDEN)
 
-    # Idempotent: already completed
-    if command.status == 'completed':
-        return Response({
-            'command_id': str(command.id),
-            'status': 'completed',
-            'capture_id': str(command.capture_record.id) if command.capture_record else None,
-            'detail': 'Already completed.',
-        }, status=status.HTTP_200_OK)
+    tab_id = request.data.get('tab_id') or request.headers.get('X-Tab-Id')
+    if tab_id and command.claimed_by and tab_id != command.claimed_by:
+        return Response({'detail': 'Command claimed by another tab.'},
+                        status=status.HTTP_403_FORBIDDEN)
+    if command.status == 'failed':
+        return Response({'detail': 'Command already failed.'},
+                        status=status.HTTP_409_CONFLICT)
 
     # Verify the Capture exists, belongs to this session, and is not already
     # linked to a different command (duplicate prevention).
     try:
         capture = Capture.objects.select_for_update().get(pk=capture_id)
-    except Capture.DoesNotExist:
+    except (Capture.DoesNotExist, ValueError, TypeError):
         return Response({'detail': 'Capture not found.'},
                         status=status.HTTP_404_NOT_FOUND)
 
@@ -1132,11 +1239,26 @@ def device_capture_command_complete(request, command_id):
             'command_id': str(command.id),
         }, status=status.HTTP_400_BAD_REQUEST)
 
-    # Complete the command and link it via Capture.capture_command FK
+    if command.status == 'completed':
+        if capture.capture_command_id != command.pk:
+            return Response({'detail': 'Completed command has a different capture.'},
+                            status=status.HTTP_400_BAD_REQUEST)
+        return Response({
+            'command_id': str(command.id),
+            'status': 'completed',
+            'capture_id': str(capture.id),
+            'detail': 'Already completed.',
+        }, status=status.HTTP_200_OK)
+
+    if capture.capture_command_id is None:
+        if Capture.objects.filter(capture_command=command).exists():
+            return Response({'detail': 'Command already linked to another capture.'},
+                            status=status.HTTP_400_BAD_REQUEST)
+        capture.capture_command = command
+        capture.save(update_fields=['capture_command'])
+
     command.status = 'completed'
     command.save(update_fields=['status'])
-    capture.capture_command = command
-    capture.save(update_fields=['capture_command'])
 
     return Response({
         'command_id': str(command.id),
@@ -1147,6 +1269,7 @@ def device_capture_command_complete(request, command_id):
 
 @api_view(['POST'])
 @permission_classes([IsAuthenticated])
+@transaction.atomic
 def device_capture_command_fail(request, command_id):
     """Mark a command as failed with an error message.
 
@@ -1157,10 +1280,7 @@ def device_capture_command_fail(request, command_id):
     error_message = request.data.get('error_message', '')
 
     try:
-        with transaction.atomic():
-            command = (CaptureCommand.objects
-                       .select_for_update()
-                       .get(pk=command_id))
+        command = CaptureCommand.objects.select_for_update().get(pk=command_id)
     except CaptureCommand.DoesNotExist:
         return Response({'detail': 'Command not found.'},
                         status=status.HTTP_404_NOT_FOUND)
@@ -1189,6 +1309,7 @@ def device_capture_command_fail(request, command_id):
 @api_view(['POST'])
 @permission_classes([AllowAny])
 @throttle_classes([DeviceFinalizeThrottle])
+@transaction.atomic
 def device_finalize(request):
     """Long-press finalization: generate one cumulative session PDF."""
     if not _device_token_ok(request):
@@ -1203,23 +1324,12 @@ def device_finalize(request):
             session.status = 'processing'
             session.save(update_fields=['status'])
         return Response({'detail': 'No captures to finalize.', 'session_id': session.id, 'status': session.status}, status=status.HTTP_400_BAD_REQUEST)
-    locked_session = LessonSession.objects.select_for_update().get(pk=session.pk)
-    pdf_bytes = build_session_pdf(locked_session)
-    if not pdf_bytes:
-        return Response({'detail': 'PDF generation failed.'}, status=status.HTTP_500_INTERNAL_SERVER_ERROR)
-    with transaction.atomic():
-        pdf_doc = PdfDocument.objects.filter(session=locked_session).order_by('-created_at').first()
-        created = pdf_doc is None
-        if created:
-            pdf_doc = PdfDocument(session=locked_session)
-        filename = 'session_%s.pdf' % locked_session.id
-        pdf_doc.file.save(filename, ContentFile(pdf_bytes), save=False)
-        pdf_doc.save()
-        if locked_session.status == 'capturing':
-            locked_session.status = 'processing'
-            locked_session.save(update_fields=['status'])
+    if session.status == 'capturing':
+        session.status = 'processing'
+        session.save(update_fields=['status'])
+    pdf_doc, created = archive_session_pdf(session)
     serializer = PdfDocumentSerializer(pdf_doc, context={'request': request})
-    return Response({'finalized': True, 'pdf': serializer.data, 'session_id': session.id, 'status': locked_session.status}, status=status.HTTP_201_CREATED if created else status.HTTP_200_OK)
+    return Response({'finalized': True, 'pdf': serializer.data, 'session_id': session.id, 'status': session.status}, status=status.HTTP_201_CREATED if created else status.HTTP_200_OK)
 
 
 @api_view(['POST'])
@@ -1279,8 +1389,13 @@ def device_processing_status(request):
                 'session_status': 'idle',
                 'processing_status': 'idle',
             })
-    # Derive state from ProcessingTask
-    task = ProcessingTask.objects.filter(session=session).order_by('-created_at').first()
+    tasks = session.processing_tasks.order_by('-created_at')
+    task = None
+    if settings.OCR_UPLOAD_TRIGGER_ENABLED:
+        task = tasks.filter(task_type='ocr_capture', capture__isnull=False,
+                            status__in=['pending', 'running']).first()
+    if task is None:
+        task = tasks.first()
     state_str = 'none'
     progress = 0
     stage = 'queued'

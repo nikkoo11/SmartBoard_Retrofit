@@ -3,9 +3,47 @@ from io import BytesIO
 from reportlab.lib.pagesizes import letter
 from reportlab.pdfgen import canvas
 from reportlab.lib.utils import ImageReader
+from django.conf import settings
+from django.core.files.base import ContentFile
+from django.db import transaction
+from rest_framework.exceptions import APIException, ValidationError
+from .models import LessonSession, PdfDocument
 
 
-def build_session_pdf(session):
+class PdfNotReady(APIException):
+    status_code = 409
+
+
+@transaction.atomic
+def archive_session_pdf(session):
+    session = LessonSession.objects.select_for_update().get(pk=session.pk)
+    captures = list(session.captures.select_for_update().order_by('created_at', 'pk'))
+    if not captures:
+        raise ValidationError({'detail': 'This session has no captures yet.'})
+    if settings.OCR_UPLOAD_TRIGGER_ENABLED:
+        if session.status in LessonSession.OPEN_STATUSES:
+            raise PdfNotReady('End the capture session before generating the final PDF.')
+        if session.capture_commands.filter(status__in=['pending', 'processing']).exists():
+            raise PdfNotReady('Wait for outstanding capture commands to finish.')
+    tasks = session.processing_tasks.filter(task_type='ocr_capture', capture__isnull=False)
+    if tasks.filter(status__in=['pending', 'running']).exists():
+        raise PdfNotReady('Wait for all capture OCR tasks to finish.')
+    if any(c.status == 'failed' for c in captures) or tasks.filter(status='failed').exclude(
+        capture__text_reviewed=True, capture__status='done',
+    ).exists():
+        raise PdfNotReady('Review and save the text for each failed capture first.')
+    if settings.OCR_UPLOAD_TRIGGER_ENABLED and any(c.status != 'done' for c in captures):
+        raise PdfNotReady('Some captures still need processing.')
+    pdf = PdfDocument.objects.filter(session=session, capture__isnull=True).order_by('-created_at').first()
+    created = pdf is None
+    if created:
+        pdf = PdfDocument(session=session)
+    pdf.file.save('session_%s.pdf' % session.pk, ContentFile(build_session_pdf(session, captures)), save=False)
+    pdf.save()
+    return pdf, created
+
+
+def build_session_pdf(session, captures=None):
     buffer = BytesIO()
     c = canvas.Canvas(buffer, pagesize=letter)
     width, height = letter
@@ -24,7 +62,8 @@ def build_session_pdf(session):
     c.drawString(72, y, 'Status: %s' % session.status)
     y -= 40
 
-    captures = session.captures.all().order_by('created_at')
+    if captures is None:
+        captures = session.captures.order_by('created_at', 'pk')
     for cap in captures:
         if y < 200:
             c.showPage()
@@ -73,7 +112,7 @@ def build_session_pdf(session):
             c.drawString(72, y, '(Image file not found)')
             y -= 18
         c.setFont('Helvetica', 10)
-        text = cap.extracted_text if cap.extracted_text and cap.extracted_text.strip() else '(No text extracted)'
+        text = cap.extracted_text if cap.text_reviewed or cap.extracted_text.strip() else '(No text extracted)'
         text_obj = c.beginText(72, y)
         text_obj.setFont('Helvetica', 10)
         for line in text.splitlines() or ['']:

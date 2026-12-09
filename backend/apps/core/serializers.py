@@ -1,4 +1,6 @@
 from rest_framework import serializers
+from django.conf import settings
+from django.db import transaction
 from .models import Course, CourseMeeting, LessonSession, Capture, PdfDocument, CaptureCommand, Notification
 
 
@@ -31,6 +33,11 @@ class CourseSerializer(serializers.ModelSerializer):
 
 
 class LessonSessionSerializer(serializers.ModelSerializer):
+    ocr_upload_trigger_enabled = serializers.SerializerMethodField()
+
+    def get_ocr_upload_trigger_enabled(self, obj):
+        return settings.OCR_UPLOAD_TRIGGER_ENABLED
+
     course_name = serializers.CharField(source='course.name', read_only=True)
     course_code = serializers.CharField(source='course.code', read_only=True)
     # The owner is set by the server. A value sent by the browser is ignored.
@@ -84,16 +91,33 @@ class CaptureSerializer(serializers.ModelSerializer):
     command_id = serializers.UUIDField(write_only=True, required=False, allow_null=True)
     tab_id = serializers.CharField(write_only=True, required=False, allow_null=True, allow_blank=True)
 
+    def validate_session(self, session):
+        if self.instance is not None and session.pk != self.instance.session_id:
+            raise serializers.ValidationError('Capture session cannot be changed.')
+        return session
+
     class Meta:
         model = Capture
         fields = '__all__'
-        read_only_fields = ['original_extracted_text']
+        read_only_fields = ['original_extracted_text', 'text_reviewed', 'upload_accepted_at',
+                            'cleaned_image', 'clean_ms', 'status', 'ocr_engine', 'error_message',
+                            'processed_at', 'capture_command']
+        extra_kwargs = {'extracted_text': {'trim_whitespace': False}}
 
     def create(self, validated_data):
         # command_id and tab_id are not model fields; pop them before save
         validated_data.pop('command_id', None)
         validated_data.pop('tab_id', None)
         return super().create(validated_data)
+
+    @transaction.atomic
+    def update(self, instance, validated_data):
+        instance = Capture.objects.select_for_update().get(pk=instance.pk)
+        if 'extracted_text' in validated_data:
+            validated_data['text_reviewed'] = True
+            if instance.status == 'failed':
+                validated_data['status'] = 'done'
+        return super().update(instance, validated_data)
 
 
 class PdfDocumentSerializer(serializers.ModelSerializer):

@@ -2,10 +2,27 @@ from django.utils import timezone
 from django.db import transaction
 import logging
 
-from .models import ProcessingTask, LessonSession
+from .models import Capture, ProcessingTask, LessonSession
 from .processing_service import process_session_automatically, SessionProcessingError
 
 logger = logging.getLogger(__name__)
+
+
+def ensure_capture_ocr_task(capture):
+    """Return the single OCR task associated with a persisted Capture."""
+    if capture is None or capture.pk is None:
+        raise ValueError('A persisted Capture is required.')
+
+    task, _ = ProcessingTask.objects.get_or_create(
+        capture_id=capture.pk,
+        task_type='ocr_capture',
+        defaults={
+            'session_id': capture.session_id,
+            'status': 'pending',
+            'attempt': 0,
+        },
+    )
+    return task
 
 
 def enqueue_process_session(session_id):

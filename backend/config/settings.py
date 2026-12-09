@@ -9,6 +9,8 @@ load_dotenv(BASE_DIR / '.env')
 
 DEBUG = os.environ.get('DJANGO_DEBUG', 'False') == 'True'
 
+OCR_UPLOAD_TRIGGER_ENABLED = False
+
 _secret_key = os.environ.get('DJANGO_SECRET_KEY', '')
 if _secret_key is None or not _secret_key.strip():
     raise ImproperlyConfigured(

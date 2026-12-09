@@ -103,6 +103,8 @@ class Capture(models.Model):
     clean_ms = models.PositiveIntegerField(blank=True, null=True)
     original_extracted_text = models.TextField(blank=True, default='')
     extracted_text = models.TextField(blank=True)
+    text_reviewed = models.BooleanField(default=False)
+    upload_accepted_at = models.DateTimeField(blank=True, null=True)
     status = models.CharField(max_length=20, choices=STATUS_CHOICES, default='queued')
     ocr_engine = models.CharField(max_length=20, blank=True, default='')
     error_message = models.TextField(blank=True, default='')
@@ -199,6 +201,7 @@ class ProcessingTask(models.Model):
     TASK_TYPE_CHOICES = [
         ('process_session', 'Process Session'),
         ('retry_session', 'Retry Session'),
+        ('ocr_capture', 'OCR Capture'),
     ]
     STAGE_CHOICES = [
         ('queued', 'Queued'),
@@ -211,11 +214,21 @@ class ProcessingTask(models.Model):
     ]
     
     session = models.ForeignKey(LessonSession, on_delete=models.CASCADE, related_name='processing_tasks')
+    capture = models.ForeignKey(
+        Capture,
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name='ocr_tasks',
+    )
     task_type = models.CharField(max_length=20, choices=TASK_TYPE_CHOICES, default='process_session')
     status = models.CharField(max_length=20, choices=STATUS_CHOICES, default='pending')
     error_message = models.TextField(blank=True, default='')
     created_at = models.DateTimeField(auto_now_add=True)
     started_at = models.DateTimeField(null=True, blank=True)
+    gemini_started_at = models.DateTimeField(blank=True, null=True)
+    gemini_finished_at = models.DateTimeField(blank=True, null=True)
+    result_saved_at = models.DateTimeField(blank=True, null=True)
     completed_at = models.DateTimeField(null=True, blank=True)
     retry_count = models.PositiveIntegerField(default=0)
     # Progress reporting fields
@@ -229,6 +242,13 @@ class ProcessingTask(models.Model):
         ordering = ['created_at']
         indexes = [
             models.Index(fields=['status', 'created_at']),
+        ]
+        constraints = [
+            models.UniqueConstraint(
+                fields=['capture'],
+                condition=models.Q(task_type='ocr_capture', capture__isnull=False),
+                name='uniq_ocr_task_per_capture',
+            ),
         ]
     
     def __str__(self):

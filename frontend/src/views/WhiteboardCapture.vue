@@ -1,6 +1,7 @@
 <script setup>
 import { ref, onMounted, watch, onBeforeUnmount, computed, nextTick } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
+import { useCaptureReview } from '../composables/useCaptureReview.js'
 import { api, request } from '../services/api.js'
 import { Play, Square, Wifi, WifiOff } from 'lucide-vue-next'
 
@@ -73,7 +74,18 @@ let cameraStream      = null
 const cleaning        = ref({})
 const cleanMsg        = ref({})
 const cleanError      = ref({})
-const extractedDrafts = ref({})
+let captureRevision = 0
+let sessionRevision = 0
+const workerMode = computed(() => {
+  const mode = sessionObj.value?.ocr_upload_trigger_enabled
+  return typeof mode === 'boolean' ? mode : null
+})
+const review = useCaptureReview(api.updateCapture, saved => {
+  ++captureRevision
+  const i = captures.value.findIndex(c => c.id === saved.id)
+  if (i !== -1) captures.value[i] = saved
+})
+const extractedDrafts = review.drafts
 const enlarged        = ref(null)
 const ocrSource       = ref({})
 const ocrPsm          = ref({})
@@ -127,7 +139,15 @@ async function loadAllSessions() {
 }
 
 async function fetchSessionObj(id) {
-  try { const s = await api.session(id); sessionObj.value = s } catch {}
+  const revision = ++sessionRevision
+  try {
+    const session = await api.session(id)
+    if (revision !== sessionRevision || String(id) !== String(selectedSession.value)) return
+    sessionObj.value = session
+    processingStatus.value = session
+  } catch {
+    if (revision === sessionRevision) sessionObj.value = null
+  }
 }
 
 async function fetchDeviceStatus() {
@@ -152,12 +172,7 @@ function stopDeviceStatusPoll() {
 }
 
 async function fetchProcessingStatus(sessionId) {
-  try {
-    const data = await api.processingStatus(sessionId)
-    processingStatus.value = data || { status: 'idle' }
-  } catch {
-    processingStatus.value = { status: 'idle' }
-  }
+  await fetchSessionObj(sessionId)
 }
 
 function startProcessingStatusPoll(sessionId) {
@@ -175,7 +190,7 @@ function stopProcessingStatusPoll() {
 // ----------------------------------------------------------------
 
 async function fetchCaptureCommands() {
-  if (!selectedSession.value) return
+  if (!selectedSession.value || workerMode.value === null || uploading.value || processingCommandId.value) return
   try {
     const data = await api.captureCommands('?status=pending&session=' + selectedSession.value)
     const commands = Array.isArray(data) ? data : (data.commands || [])
@@ -296,7 +311,7 @@ function markProcessed(id) {
 }
 
 async function processCapture(c) {
-  if (!c || !c.id) return
+  if (workerMode.value !== false || !c?.id || c.text_reviewed) return
   if (processedCaptureIds.value.has(c.id) || processingCaptureIds.value.has(c.id)) return
   const next = new Set(processingCaptureIds.value)
   next.add(c.id)
@@ -318,10 +333,6 @@ async function processCapture(c) {
       if (isMounted.value) ocrEngine.value[updated.id] = 'tesseract'
       await runOcr(updated)
     }
-        const text = extractedDrafts.value[updated.id]
-    if (text && String(text).trim()) {
-      await api.updateCapture(updated.id, { extracted_text: text })
-    }
     markProcessed(c.id)
   } catch {}
   finally {
@@ -335,15 +346,21 @@ async function processCapture(c) {
 // which hid the captures list). "silent" is used by the 5-second poll so the
 // list does not flicker. Network errors no longer clear the list.
 async function fetchCaptures(id, silent = false) {
+  const revision = ++captureRevision
   if (isMounted.value && !silent) loadingCaptures.value = true
   try {
-    const data = await api.captures('?session=' + id)
-    if (!isMounted.value) return
+    let page = await api.captures('?session=' + id)
+    const all = []
+    while (true) {
+      all.push(...(Array.isArray(page) ? page : page.results))
+      if (!page.next) break
+      page = await request(page.next)
+    }
+    if (!isMounted.value || revision !== captureRevision) return false
     if (String(selectedSession.value) !== String(id)) return
-    captures.value = Array.isArray(data) ? data : (data.results || [])
+    captures.value = all
     captures.value.forEach(c => {
-      // keep what the user is editing; only fill the draft the first time
-      if (extractedDrafts.value[c.id] === undefined) extractedDrafts.value[c.id] = c.extracted_text || ''
+      review.sync(c)
       if (!ocrSource.value[c.id]) ocrSource.value[c.id] = 'threshold'
       if (!ocrPsm.value[c.id]) ocrPsm.value[c.id] = 6
       if (ocrCrop.value[c.id] === undefined) ocrCrop.value[c.id] = true
@@ -360,13 +377,14 @@ async function fetchCaptures(id, silent = false) {
     for (const c of captures.value) {
       if (!knownCaptureIds.value.has(c.id)) {
         knownCaptureIds.value = new Set([...knownCaptureIds.value, c.id])
-        if (!isFirstLoad && !processedCaptureIds.value.has(c.id) && !processingCaptureIds.value.has(c.id)) {
+        if (workerMode.value === false && !isFirstLoad && !processedCaptureIds.value.has(c.id) && !processingCaptureIds.value.has(c.id)) {
           processCapture(c)
         }
       }
     }
+    return true
   } catch {
-    // keep the old list when the network fails
+    return false
   } finally {
     if (isMounted.value && !silent) loadingCaptures.value = false
   }
@@ -653,6 +671,7 @@ async function processAllSelected() {
 }
 
 async function upload(commandId) {
+  if (workerMode.value === null) { uploadError.value = 'OCR mode unavailable. Waiting for the backend.'; return }
   if (!file.value) { uploadError.value = 'Please choose an image first.'; return }
   if (!selectedSession.value) { uploadError.value = 'Please select or start a session first.'; return }
   const sessionExists = sessions.value.some(s => String(s.id) === String(selectedSession.value))
@@ -678,73 +697,19 @@ async function upload(commandId) {
       let completed = false
       for (let attempt = 0; attempt < 2 && !completed; attempt++) {
         try {
-          await api.completeCaptureCommand(commandId, created.id)
+          await api.completeCaptureCommand(commandId, created.id, tabId.value)
           completed = true
         } catch (e) {
           if (attempt === 1) {
-            try { await api.failCaptureCommand(commandId, 'Command completion failed after upload') } catch {}
+            throw new Error('Capture saved, but acknowledgment failed.')
           }
         }
       }
     }
 
-    markProcessed(created.id)
     file.value = null; preview.value = ''
-    await fetchCaptures(selectedSession.value, true)
-    const capture = captures.value.find(c => c.id === created.id)
-    if (capture) {
-      ocrSource.value[capture.id] = 'cleaned'
-      uploadStep.value = 'Cleaning photo...'
-      try {
-        await cleanCapture(capture)
-      } catch (e) {
-        cleanError.value[capture.id] = e && e.message ? e.message : 'Cleaning failed'
-      }
-      const updated = captures.value.find(c => c.id === created.id) || capture
-      const online = typeof navigator !== 'undefined' ? navigator.onLine : true
-      try {
-        if (online) {
-          ocrEngine.value[updated.id] = 'gemini'
-          uploadStep.value = 'Reading text with Gemini...'
-          await runOcr(updated)
-          if (ocrErr.value[updated.id]) {
-            ocrEngine.value[updated.id] = 'tesseract'
-            ocrErr.value[updated.id] = ''
-            uploadStep.value = 'Gemini failed, using offline reader...'
-            await runOcr(updated)
-          }
-        } else {
-          ocrEngine.value[updated.id] = 'tesseract'
-          uploadStep.value = 'Reading text with Tesseract...'
-          await runOcr(updated)
-        }
-      } catch (e) {
-        ocrErr.value[updated.id] = e && e.message ? e.message : 'OCR failed'
-      }
-      const text = extractedDrafts.value[updated.id]
-      if (text && String(text).trim()) {
-        uploadStep.value = 'Saving text...'
-        try {
-          await api.updateCapture(updated.id, { extracted_text: text })
-        } catch (e) {
-          uploadError.value = e && e.message ? e.message : 'Failed to save extracted text'
-          uploadStep.value = ''
-          return
-        }
-        uploadStep.value = 'Done'
-        setTimeout(() => { uploadStep.value = '' }, 1500)
-
-        finalizeMsg.value =
-          'Capture processed and text saved. Please review the extracted text before generating the PDF.'
-        await fetchCaptures(selectedSession.value, true)
-      } else {
-        // show the real OCR reason if there is one
-        uploadError.value = ocrErr.value[updated.id]
-          ? 'OCR failed: ' + ocrErr.value[updated.id]
-          : 'OCR did not return usable text.'
-        uploadStep.value = ''
-      }
-    }
+    if (workerMode.value === false) await processCapture(created)
+    void fetchCaptures(selectedSession.value, true)
   } catch (e) {
     // Mark command as failed if upload itself failed
     if (commandId) {
@@ -758,7 +723,7 @@ async function upload(commandId) {
 
 async function saveExtracted(c) {
   try {
-    await api.updateCapture(c.id, { extracted_text: extractedDrafts.value[c.id] || '' })
+    await review.save(c, c.status === 'failed')
     ocrMsg.value[c.id] = 'Text saved successfully.'
     await fetchCaptures(selectedSession.value, true)
   } catch { uploadError.value = 'Failed to save extracted text' }
@@ -774,15 +739,17 @@ async function generateFinalPdf() {
   uploadError.value = ''
 
   try {
-    // Save all reviewed text first
-    for (const c of captures.value) {
-      await api.updateCapture(c.id, {
-        extracted_text: extractedDrafts.value[c.id] || ''
-      })
-    }
+    const id = selectedSession.value
+    await review.preparePdf(async () => {
+      if (workerMode.value === null || !await fetchCaptures(id, true)) {
+        throw new Error('Unable to load the complete session for PDF generation.')
+      }
+      return captures.value
+    })
+    if (id !== selectedSession.value) throw new Error('The selected session changed.')
 
     // Generate one PDF for the entire session
-    const pdfData = await api.generatePdf(selectedSession.value)
+    await api.generatePdf(selectedSession.value)
 
     // Mark the session finalized only after PDF succeeds
     await api.updateSession(selectedSession.value, {
@@ -803,15 +770,13 @@ async function generateFinalPdf() {
 
 async function copyText(id) {
   try {
-    await navigator.clipboard.writeText(extractedDrafts.value[id] || '')
+    await navigator.clipboard.writeText(extractedDrafts[id] || '')
     copiedId.value = id; setTimeout(() => { copiedId.value = null }, 2000)
   } catch {}
 }
 
 async function runOcr(c) {
-  if ((extractedDrafts.value[c.id] || '').trim()) {
-    if (!confirm('Replace existing text with new OCR result?')) return
-  }
+  if (workerMode.value !== false || c.text_reviewed || review.dirty[c.id]) return
   ocrRunning.value[c.id] = true
   ocrMsg.value[c.id] = ''; ocrErr.value[c.id] = ''; ocrConfidence.value[c.id] = null
   ocrMs.value[c.id] = null; ocrCropped.value[c.id] = null
@@ -824,14 +789,14 @@ async function runOcr(c) {
     const crop    = ocrCrop.value[c.id] ? 1 : 0
     const minConf = ocrMinConf.value[c.id] || 0
     const filt    = ocrFilter.value[c.id] || 'line'
-    const data = await api.ocrCapture(c.id, `engine=${engine}&source=${src}&psm=${psm}&crop=${crop}&min_conf=${minConf}&filter=${filt}&save=0`)
+    const data = await api.ocrCapture(c.id, `engine=${engine}&source=${src}&psm=${psm}&crop=${crop}&min_conf=${minConf}&filter=${filt}&save=1`)
     ocrCropped.value[c.id]      = data.cropped === true
     ocrWordsDropped.value[c.id] = data.words_dropped || 0
     ocrLinesDropped.value[c.id] = data.lines_dropped || 0
     if (!data.text || !String(data.text).trim()) {
       ocrMsg.value[c.id] = 'No text was detected.'
     } else {
-      extractedDrafts.value[c.id] = data.text
+      await fetchCaptures(selectedSession.value, true)
       ocrMsg.value[c.id]           = 'OCR draft ready — review before saving.'
       ocrConfidence.value[c.id]    = data.confidence
       ocrMs.value[c.id]            = data.ms
@@ -841,13 +806,10 @@ async function runOcr(c) {
 }
 
 async function cleanCapture(c) {
-  if (cleaning.value[c.id]) return
+  if (workerMode.value !== false || cleaning.value[c.id]) return
   cleaning.value[c.id] = true; cleanMsg.value[c.id] = ''; cleanError.value[c.id] = ''
   try {
     const data = await api.cleanCapture(c.id)
-    const idx = captures.value.findIndex(x => x.id === c.id)
-    if (idx !== -1) captures.value[idx] = data
-    extractedDrafts.value[data.id] = data.extracted_text || ''
     if (data.clean_ms != null) cleanMsg.value[data.id] = `Cleaned in ${data.clean_ms} ms`
   } catch (e) { cleanError.value[c.id] = e.message || 'Cleaning failed' }
   finally { cleaning.value[c.id] = false }
@@ -877,7 +839,7 @@ async function endSession() {
     await fetchSessionObj(selectedSession.value)
     await fetchDeviceStatus()
 
-    finalizeMsg.value = 'Capture session ended. Automatic processing started (cleaning, OCR, PDF, email).'
+    finalizeMsg.value = 'Session ended. Review the saved captures before generating the PDF.'
   } catch (e) {
     uploadError.value = e.message || 'Failed to end session'
   } finally {
@@ -898,10 +860,15 @@ watch(selectedSession, async (v) => {
   if (capturePoll) { clearInterval(capturePoll); capturePoll = null }
   stopProcessingStatusPoll()
   stopCaptureCommandPoll()
+  sessionObj.value = null
+  ++sessionRevision
+  ++captureRevision
   captures.value = []
   if (v) {
     await fetchSessionObj(v)
+    if (v !== selectedSession.value) return
     await fetchCaptures(v)
+    if (v !== selectedSession.value) return
     await fetchDeviceStatus()
     startDeviceStatusPoll()
     startProcessingStatusPoll(v)
@@ -909,7 +876,7 @@ watch(selectedSession, async (v) => {
     if (isMounted.value) finalizeMsg.value = ''
     if (!isMounted.value) return
     capturePoll = setInterval(async () => {
-      if (pollingInProgress.value || uploading.value) return
+      if (pollingInProgress.value || uploading.value || finalizing.value) return
       pollingInProgress.value = true
       try { await fetchCaptures(v, true) }
       finally { pollingInProgress.value = false }
@@ -955,7 +922,7 @@ onMounted(async () => {
     <div class="card mb-4">
       <label style="display:block; font-size:.8125rem; font-weight:500; color:var(--muted); margin-bottom:.5rem;">Active Session</label>
       <div style="display:flex; align-items:center; gap:.75rem; flex-wrap:wrap;">
-        <select v-model="selectedSession" style="flex:1; min-width:200px; max-width:480px;">
+        <select :disabled="finalizing || uploading || !!processingCommandId" v-model="selectedSession" style="flex:1; min-width:200px; max-width:480px;">
           <option value="">Select a session…</option>
           <option v-for="s in sessions" :key="s.id" :value="s.id">{{ s.course_code }} – {{ s.title }} ({{ s.date }})</option>
         </select>
@@ -1006,13 +973,14 @@ onMounted(async () => {
     </div>
 
     <!-- Upload + Finalize -->
+    <p v-if="selectedSession && workerMode === null" class="alert alert-error">OCR mode unavailable. Capture processing is paused until the backend responds.</p>
     <div v-if="selectedSession" class="card mb-4">
       <div style="display:flex; align-items:center; gap:.5rem; flex-wrap:wrap; margin-bottom:.75rem;">
         <button v-if="!cameraOpen && !cameraInitializing" class="btn btn-secondary btn-sm" @click="openCamera" :disabled="uploading">Start Camera</button>
         <button v-if="cameraInitializing" class="btn btn-secondary btn-sm" disabled>
           <span class="spinner" style="width:12px;height:12px;border-width:2px;"></span>Starting…
         </button>
-        <button v-if="cameraOpen" class="btn btn-primary btn-sm" @click="captureFrame()">Capture Whiteboard</button>
+        <button v-if="cameraOpen" class="btn btn-primary btn-sm" :disabled="workerMode === null" @click="captureFrame()">Capture Whiteboard</button>
         <button v-if="cameraOpen" class="btn btn-secondary btn-sm" @click="cancelCamera">Stop Camera</button>
         <button v-if="file && preview && !cameraOpen && !cameraInitializing" class="btn btn-secondary btn-sm" @click="retake">Retake</button>
         <select
@@ -1056,7 +1024,7 @@ onMounted(async () => {
       </div>
 
       <div style="display:flex; align-items:center; gap:.5rem; flex-wrap:wrap;">
-        <button class="btn btn-primary" @click="upload" :disabled="!file || uploading || !selectedSession">
+        <button class="btn btn-primary" @click="upload()" :disabled="!file || uploading || workerMode === null">
           <span v-if="uploading" class="spinner" style="width:14px;height:14px;border-width:2px;"></span>
           {{ uploading ? 'Uploading…' : 'Upload' }}
         </button>
@@ -1154,7 +1122,7 @@ onMounted(async () => {
             <span v-else-if="c.status === 'processing'" class="badge badge-processing" style="display:inline-flex; align-items:center; gap:.375rem;">
               <span class="spinner" style="width:10px; height:10px; border-width:2px;"></span> Processing…
             </span>
-            <span v-else-if="c.status === 'done'" class="badge badge-finalized">Done</span>
+            <span v-else-if="c.status === 'done'" class="badge badge-finalized">{{ c.text_reviewed ? 'Reviewed' : 'Done' }}</span>
             <span v-else-if="c.status === 'failed'" class="badge badge-capturing">Failed</span>
             <div v-if="c.status === 'failed' && c.error_message" style="font-size:.75rem; color:var(--danger); margin-top:.375rem;">{{ c.error_message }}</div>
           </div>
@@ -1179,6 +1147,7 @@ onMounted(async () => {
           <div style="border-top:1px solid var(--border); padding-top:.875rem;">
             <div class="section-title" style="margin-bottom:.75rem;">Text Recognition (OCR)</div>
 
+            <template v-if="workerMode === false">
             <!-- Engine + source + psm row -->
             <div style="display:flex; flex-wrap:wrap; align-items:center; gap:.5rem; margin-bottom:.625rem;">
               <select v-model="ocrEngine[c.id]" style="width:auto; min-width:120px;">
@@ -1224,11 +1193,12 @@ onMounted(async () => {
               </label>
             </div>
 
+            </template>
             <!-- OCR result feedback -->
             <div v-if="ocrErr[c.id]" class="alert alert-error" style="margin-bottom:.5rem;">{{ ocrErr[c.id] }}</div>
             <div v-if="ocrMsg[c.id]" class="alert alert-success" style="margin-bottom:.5rem;">{{ ocrMsg[c.id] }}</div>
 
-            <div v-if="ocrEngine[c.id] !== 'gemini'" style="display:flex; flex-wrap:wrap; gap:.5rem 1rem; margin-bottom:.5rem;">
+            <div v-if="workerMode === false && ocrEngine[c.id] !== 'gemini'" style="display:flex; flex-wrap:wrap; gap:.5rem 1rem; margin-bottom:.5rem;">
               <span v-if="ocrCropped[c.id] === true"  style="font-size:.75rem; color:var(--muted);">✓ Cropped to board</span>
               <span v-if="ocrCropped[c.id] === false" style="font-size:.75rem; color:var(--warning);">Board not found — full image used</span>
               <span v-if="ocrWordsDropped[c.id] > 0" style="font-size:.75rem; color:var(--muted);">{{ ocrWordsDropped[c.id] }} words filtered</span>
@@ -1241,20 +1211,20 @@ onMounted(async () => {
             <div style="position:relative; margin-bottom:.625rem;">
               <label style="font-size:.75rem; font-weight:500; color:var(--muted); margin-bottom:.375rem; display:block;">Extracted text <span style="font-weight:400;">(review and edit before saving)</span></label>
               <textarea
-                v-model="extractedDrafts[c.id]"
+                :value="extractedDrafts[c.id]" @input="review.edit(c, $event.target.value)" :disabled="finalizing"
                 rows="5"
-                placeholder="Run OCR to extract text, or type manually…"
+                placeholder="Review the recognized text or enter a correction."
                 style="font-family:monospace; font-size:.8125rem; line-height:1.7; resize:vertical;"
               ></textarea>
             </div>
 
             <!-- Action buttons -->
             <div style="display:flex; align-items:center; gap:.5rem; flex-wrap:wrap;">
-              <button class="btn btn-primary btn-sm" @click="saveExtracted(c)">Save text</button>
+              <button class="btn btn-primary btn-sm" :disabled="finalizing || (!review.dirty[c.id] && c.status !== 'failed')" @click="saveExtracted(c)">{{ c.status === 'failed' ? 'Accept reviewed text and resolve failure' : 'Save text' }}</button>
               <button class="btn btn-secondary btn-sm" @click="copyText(c.id)" :disabled="!extractedDrafts[c.id]">
                 {{ copiedId === c.id ? '✓ Copied' : 'Copy text' }}
               </button>
-              <button class="btn btn-secondary btn-sm" @click="cleanCapture(c)" :disabled="cleaning[c.id]">
+              <button class="btn btn-secondary btn-sm" v-if="workerMode === false" @click="cleanCapture(c)" :disabled="cleaning[c.id]">
                 <span v-if="cleaning[c.id]" class="spinner" style="width:12px;height:12px;border-width:2px;"></span>
                 {{ cleaning[c.id] ? 'Cleaning…' : c.cleaned_image ? 'Clean again' : 'Clean image' }}
               </button>
@@ -1286,7 +1256,7 @@ onMounted(async () => {
             <div><strong>Processing Failed</strong></div>
             <div style="font-size:.8125rem; margin-top:.25rem;">{{ processingStatus.processing_error || 'Unknown error' }}</div>
             <div style="margin-top:.5rem;">
-              <button class="btn btn-primary btn-sm" @click="retryProcessing" :disabled="retryingProcessing">
+              <button class="btn btn-primary btn-sm" v-if="workerMode === false" @click="retryProcessing" :disabled="retryingProcessing">
                 <span v-if="retryingProcessing" class="spinner" style="width:12px;height:12px;border-width:2px;"></span>
                 {{ retryingProcessing ? 'Retrying…' : 'Retry Processing' }}
               </button>
@@ -1294,8 +1264,8 @@ onMounted(async () => {
           </div>
           
           <div v-else-if="processingStatus.processing_status === 'awaiting_review'" class="alert alert-info" style="margin-top:.5rem;">
-            <div><strong>OCR complete — awaiting teacher review</strong></div>
-            <div style="font-size:.8125rem; margin-top:.25rem;">Review the extracted text below. No final PDF has been generated.</div>
+            <div><strong>Ready for teacher review</strong></div>
+            <div style="font-size:.8125rem; margin-top:.25rem;">Review the capture text and resolve any OCR failures before generating the PDF.</div>
           </div>
 
           <div v-else-if="processingStatus.processing_status === 'completed'" class="alert alert-success" style="margin-top:.5rem;">
@@ -1324,7 +1294,7 @@ onMounted(async () => {
         <button
           class="btn btn-primary"
           @click="generateFinalPdf"
-          :disabled="finalizing || processingCount > 0 || waitingCount > 0"
+          :disabled="workerMode === null || finalizing || processingCount > 0 || waitingCount > 0"
         >
           <span v-if="finalizing" class="spinner" style="width:14px;height:14px;border-width:2px;"></span>
           {{ finalizing ? 'Generating PDF…' : 'Generate Final PDF' }}

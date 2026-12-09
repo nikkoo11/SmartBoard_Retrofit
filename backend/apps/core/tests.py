@@ -9,6 +9,7 @@ from datetime import timedelta
 
 from django.test import TestCase, override_settings
 from django.core.files.uploadedfile import SimpleUploadedFile
+from django.db import IntegrityError, transaction
 from django.utils import timezone
 from rest_framework.test import APIClient
 
@@ -334,6 +335,79 @@ class CaptureStatusTests(_DeviceTestBase):
         capture.refresh_from_db()
         self.assertEqual(capture.status, 'failed')
         self.assertIn('boom', capture.error_message)
+
+
+class DatabaseFoundationTests(_DeviceTestBase):
+    """Source-level database foundation tests for Capture-specific OCR tasks."""
+
+    def test_capture_text_reviewed_defaults_to_false(self):
+        capture = Capture.objects.create(
+            session=self.session,
+            image='board_images/foundation.jpg',
+        )
+        self.assertFalse(capture.text_reviewed)
+
+    def test_upload_accepted_at_is_nullable(self):
+        capture = Capture.objects.create(
+            session=self.session,
+            image='board_images/foundation.jpg',
+        )
+        self.assertIsNone(capture.upload_accepted_at)
+
+    def test_multiple_legacy_tasks_can_have_null_capture(self):
+        ProcessingTask.objects.create(
+            session=self.session,
+            task_type='process_session',
+        )
+        ProcessingTask.objects.create(
+            session=self.session,
+            task_type='retry_session',
+        )
+        self.assertEqual(
+            ProcessingTask.objects.filter(session=self.session, capture__isnull=True).count(),
+            2,
+        )
+
+    def test_one_ocr_capture_task_is_allowed_per_capture(self):
+        capture = Capture.objects.create(
+            session=self.session,
+            image='board_images/foundation.jpg',
+        )
+        task = ProcessingTask.objects.create(
+            session=self.session,
+            capture=capture,
+            task_type='ocr_capture',
+            attempt=0,
+        )
+        self.assertEqual(task.attempt, 0)
+        self.assertEqual(task.capture_id, capture.id)
+
+    def test_duplicate_ocr_capture_task_is_rejected_by_database_constraint(self):
+        capture = Capture.objects.create(
+            session=self.session,
+            image='board_images/foundation.jpg',
+        )
+        ProcessingTask.objects.create(
+            session=self.session,
+            capture=capture,
+            task_type='ocr_capture',
+            attempt=0,
+        )
+        with self.assertRaises(IntegrityError):
+            with transaction.atomic():
+                ProcessingTask.objects.create(
+                    session=self.session,
+                    capture=capture,
+                    task_type='ocr_capture',
+                    attempt=0,
+                )
+
+    def test_legacy_attempt_default_and_value_remain_unchanged(self):
+        task = ProcessingTask.objects.create(
+            session=self.session,
+            task_type='process_session',
+        )
+        self.assertEqual(task.attempt, 1)
 
 
 class AuthTests(_DeviceTestBase):
@@ -1404,7 +1478,7 @@ class DeviceProgressRangeTests(_DeviceTestBase):
                     {'text': 'Second board text'},
                 ],
             ) as mock_ocr:
-                with patch('apps.core.processing_service.build_session_pdf') as mock_pdf:
+                with patch('apps.core.processing_service.archive_session_pdf') as mock_pdf:
                     Command().process_pending_tasks()
 
         task.refresh_from_db()
@@ -1532,7 +1606,7 @@ class DeviceProgressRangeTests(_DeviceTestBase):
         from unittest.mock import patch
         with patch('apps.core.processing_service.clean_board_image') as mock_clean:
             with patch('apps.core.processing_service.run_ocr') as mock_ocr:
-                with patch('apps.core.processing_service.build_session_pdf') as mock_pdf:
+                with patch('apps.core.processing_service.archive_session_pdf') as mock_pdf:
                     result = process_session_automatically(self.session.id)
 
         self.session.refresh_from_db()
@@ -1669,7 +1743,7 @@ class DeviceProgressRangeTests(_DeviceTestBase):
             mock_clean.return_value = {'clean_ms': 100}
             with patch('apps.core.processing_service.run_ocr') as mock_ocr:
                 mock_ocr.return_value = {'text': 'sample text'}
-                with patch('apps.core.processing_service.build_session_pdf') as mock_pdf:
+                with patch('apps.core.processing_service.archive_session_pdf') as mock_pdf:
                     result = process_session_automatically(self.session.id)
 
         self.session.refresh_from_db()
@@ -1694,7 +1768,7 @@ class DeviceProgressRangeTests(_DeviceTestBase):
             mock_clean.return_value = {'clean_ms': 100}
             with patch('apps.core.processing_service.run_ocr') as mock_ocr:
                 mock_ocr.return_value = {'text': 'sample text'}
-                with patch('apps.core.processing_service.build_session_pdf') as mock_pdf:
+                with patch('apps.core.processing_service.archive_session_pdf') as mock_pdf:
                     result = process_session_automatically(self.session.id)
 
         self.session.refresh_from_db()
@@ -1871,3 +1945,484 @@ class NotificationModelTests(TestCase):
         from apps.core.models import Notification
         self.assertEqual(Notification._meta.ordering, ['-created_at'])
 
+
+
+@override_settings(DEVICE_TOKEN=DEVICE_TOKEN)
+class Checkpoint2UploadTriggerTests(_DeviceTestBase):
+    """Checkpoint 2: upload-triggered ocr_capture task creation and idempotency."""
+
+    def _upload_file(self, name='board.jpg'):
+        return SimpleUploadedFile(name, _real_jpeg_bytes(), content_type='image/jpeg')
+
+    def test_default_feature_flag_is_false(self):
+        from django.conf import settings
+        self.assertFalse(settings.OCR_UPLOAD_TRIGGER_ENABLED)
+
+    @override_settings(OCR_UPLOAD_TRIGGER_ENABLED=False)
+    def test_disabled_flag_creates_no_ocr_task_and_leaves_upload_accepted_at_null(self):
+        res = self.client.post(
+            '/api/captures/',
+            {'session': self.session.id, 'image': self._upload_file()},
+            format='multipart',
+        )
+        self.assertEqual(res.status_code, 201)
+        capture = Capture.objects.get(pk=res.data['id'])
+        self.assertIsNone(capture.upload_accepted_at)
+        self.assertEqual(
+            ProcessingTask.objects.filter(capture=capture, task_type='ocr_capture').count(),
+            0,
+        )
+
+    @override_settings(OCR_UPLOAD_TRIGGER_ENABLED=True)
+    def test_browser_upload_creates_one_ocr_task_when_enabled(self):
+        res = self.client.post(
+            '/api/captures/',
+            {'session': self.session.id, 'image': self._upload_file()},
+            format='multipart',
+        )
+        self.assertEqual(res.status_code, 201)
+        capture = Capture.objects.get(pk=res.data['id'])
+        self.assertIsNotNone(capture.upload_accepted_at)
+        tasks = ProcessingTask.objects.filter(capture=capture, task_type='ocr_capture')
+        self.assertEqual(tasks.count(), 1)
+        task = tasks.first()
+        self.assertEqual(task.attempt, 0)
+        self.assertEqual(task.session_id, capture.session_id)
+        self.assertEqual(task.status, 'pending')
+
+    @override_settings(OCR_UPLOAD_TRIGGER_ENABLED=True)
+    def test_device_capture_upload_creates_one_ocr_task_when_enabled(self):
+        self.session.status = 'capturing'
+        self.session.save(update_fields=['status'])
+        state = CameraState.objects.get(pk=1)
+        state.armed_session = self.session
+        state.expires_at = timezone.now() + timedelta(minutes=30)
+        state.save()
+
+        res = self.client.post(
+            '/api/device/capture/',
+            {'image': self._upload_file('device.jpg')},
+            format='multipart',
+            **self.auth,
+        )
+        self.assertEqual(res.status_code, 201)
+        capture = Capture.objects.get(pk=res.data['capture_id'])
+        self.assertIsNotNone(capture.upload_accepted_at)
+        tasks = ProcessingTask.objects.filter(capture=capture, task_type='ocr_capture')
+        self.assertEqual(tasks.count(), 1)
+        task = tasks.first()
+        self.assertEqual(task.attempt, 0)
+        self.assertEqual(task.session_id, capture.session_id)
+
+    @override_settings(OCR_UPLOAD_TRIGGER_ENABLED=True)
+    def test_repeated_command_upload_returns_existing_capture_without_duplicating_task(self):
+        cmd = CaptureCommand.objects.create(session=self.session, status='pending')
+        res1 = self.client.post(
+            '/api/captures/',
+            {
+                'session': self.session.id,
+                'image': self._upload_file('cmd1.jpg'),
+                'command_id': str(cmd.id),
+                'tab_id': 'tab-1',
+            },
+            format='multipart',
+        )
+        self.assertEqual(res1.status_code, 201)
+        capture_id = res1.data['id']
+
+        res2 = self.client.post(
+            '/api/captures/',
+            {
+                'session': self.session.id,
+                'image': self._upload_file('cmd2.jpg'),
+                'command_id': str(cmd.id),
+                'tab_id': 'tab-1',
+            },
+            format='multipart',
+        )
+        self.assertEqual(res2.status_code, 200)
+        self.assertEqual(res2.data['id'], capture_id)
+        self.assertEqual(Capture.objects.filter(capture_command=cmd).count(), 1)
+        self.assertEqual(
+            ProcessingTask.objects.filter(capture_id=capture_id, task_type='ocr_capture').count(),
+            1,
+        )
+
+    @override_settings(OCR_UPLOAD_TRIGGER_ENABLED=True)
+    def test_existing_capture_retry_ensures_missing_ocr_task_without_duplication(self):
+        cmd = CaptureCommand.objects.create(
+            session=self.session, status='completed', claimed_by='tab-1'
+        )
+        existing = Capture.objects.create(
+            session=self.session,
+            image='board_images/existing.jpg',
+            capture_command=cmd,
+        )
+        self.assertEqual(
+            ProcessingTask.objects.filter(capture=existing, task_type='ocr_capture').count(),
+            0,
+        )
+
+        res = self.client.post(
+            '/api/captures/',
+            {
+                'session': self.session.id,
+                'image': self._upload_file('retry.jpg'),
+                'command_id': str(cmd.id),
+                'tab_id': 'tab-1',
+            },
+            format='multipart',
+        )
+        self.assertEqual(res.status_code, 200)
+        self.assertEqual(res.data['id'], existing.id)
+        self.assertEqual(
+            ProcessingTask.objects.filter(capture=existing, task_type='ocr_capture').count(),
+            1,
+        )
+
+    @override_settings(OCR_UPLOAD_TRIGGER_ENABLED=True)
+    def test_invalid_upload_creates_no_task(self):
+        res = self.client.post(
+            '/api/captures/',
+            {'session': self.session.id},
+            format='multipart',
+        )
+        self.assertEqual(res.status_code, 400)
+        self.assertEqual(ProcessingTask.objects.filter(task_type='ocr_capture').count(), 0)
+
+    @override_settings(OCR_UPLOAD_TRIGGER_ENABLED=True)
+    def test_database_failure_during_task_creation_rolls_back_capture(self):
+        from unittest.mock import patch
+        from django.db import DatabaseError
+
+        before_captures = Capture.objects.count()
+        before_tasks = ProcessingTask.objects.count()
+        with patch('apps.core.views.ensure_capture_ocr_task', side_effect=DatabaseError('db down')):
+            res = self.client.post(
+                '/api/captures/',
+                {'session': self.session.id, 'image': self._upload_file('fail.jpg')},
+                format='multipart',
+            )
+        self.assertEqual(res.status_code, 503)
+        self.assertEqual(Capture.objects.count(), before_captures)
+        self.assertEqual(ProcessingTask.objects.count(), before_tasks)
+
+    @override_settings(OCR_UPLOAD_TRIGGER_ENABLED=True)
+    def test_capture_session_cannot_be_changed_via_patch(self):
+        other_session = LessonSession.objects.create(
+            course=self.course, title='Lecture 2',
+            date=timezone.now().date(), status='draft',
+            owner=self.teacher,
+        )
+        capture = Capture.objects.create(
+            session=self.session,
+            image='board_images/immutable_session.jpg',
+        )
+        res = self.client.patch(
+            f'/api/captures/{capture.id}/',
+            {'session': other_session.id},
+            format='json',
+        )
+        self.assertEqual(res.status_code, 400)
+        capture.refresh_from_db()
+        self.assertEqual(capture.session_id, self.session.id)
+
+    @override_settings(OCR_UPLOAD_TRIGGER_ENABLED=True)
+    def test_permissions_and_ownership_enforced_on_upload_and_patch(self):
+        from django.contrib.auth import get_user_model
+        from apps.core.models import TeacherProfile, StudentProfile
+
+        User = get_user_model()
+        other_teacher = User.objects.create_user(username='other_t', password='pw')
+        TeacherProfile.objects.create(user=other_teacher, approval_status='approved')
+        student = User.objects.create_user(username='student_u', password='pw')
+        StudentProfile.objects.create(user=student)
+
+        other_client = APIClient()
+        other_client.force_login(other_teacher)
+        res = other_client.post(
+            '/api/captures/',
+            {'session': self.session.id, 'image': self._upload_file('unauth.jpg')},
+            format='multipart',
+        )
+        self.assertEqual(res.status_code, 403)
+
+        student_client = APIClient()
+        student_client.force_login(student)
+        res_student = student_client.post(
+            '/api/captures/',
+            {'session': self.session.id, 'image': self._upload_file('stud.jpg')},
+            format='multipart',
+        )
+        self.assertEqual(res_student.status_code, 403)
+
+    def test_legacy_session_task_behavior_and_attempt_default_unchanged(self):
+        from apps.core.tasks import enqueue_process_session
+        task = enqueue_process_session(self.session.id)
+        self.assertEqual(task.task_type, 'process_session')
+        self.assertEqual(task.attempt, 1)
+        self.assertIsNone(task.capture)
+
+
+from django.test import TransactionTestCase
+
+
+@override_settings(OCR_UPLOAD_TRIGGER_ENABLED=True)
+class Checkpoint2ConcurrencyTests(TransactionTestCase):
+    """Verify concurrent same-command uploads do not create duplicate Captures or tasks."""
+
+    def test_concurrent_same_command_requests_produce_single_capture_and_task(self):
+        import threading
+        from django.contrib.auth import get_user_model
+        from django.db import close_old_connections
+        from apps.core.models import TeacherProfile
+
+        User = get_user_model()
+        teacher = User.objects.create_user(username='conc_teacher', password='pw')
+        TeacherProfile.objects.create(user=teacher, approval_status='approved')
+        course = Course.objects.create(code='CONC101', name='Concurrency')
+        session = LessonSession.objects.create(
+            course=course, title='Conc Session',
+            date=timezone.now().date(), status='capturing',
+            owner=teacher,
+        )
+        cmd = CaptureCommand.objects.create(session=session, status='pending')
+
+        barrier = threading.Barrier(2)
+        results = []
+        lock = threading.Lock()
+
+        def worker(idx):
+            close_old_connections()
+            client = APIClient()
+            client.force_login(teacher)
+            img = SimpleUploadedFile(f'conc_{idx}.jpg', _real_jpeg_bytes(), content_type='image/jpeg')
+            barrier.wait(timeout=5)
+            res = client.post(
+                '/api/captures/',
+                {
+                    'session': session.id,
+                    'image': img,
+                    'command_id': str(cmd.id),
+                    'tab_id': 'shared-tab',
+                },
+                format='multipart',
+            )
+            with lock:
+                results.append((res.status_code, res.data.get('id')))
+            close_old_connections()
+
+        t1 = threading.Thread(target=worker, args=(1,))
+        t2 = threading.Thread(target=worker, args=(2,))
+        t1.start()
+        t2.start()
+        t1.join(timeout=15)
+        t2.join(timeout=15)
+
+        self.assertEqual(len(results), 2)
+        statuses = sorted(r[0] for r in results)
+        self.assertEqual(statuses, [200, 201])
+        capture_ids = {r[1] for r in results}
+        self.assertEqual(len(capture_ids), 1)
+        self.assertEqual(Capture.objects.filter(capture_command=cmd).count(), 1)
+        self.assertEqual(
+            ProcessingTask.objects.filter(capture_id=next(iter(capture_ids)), task_type='ocr_capture').count(),
+            1,
+        )
+
+
+class Checkpoint3GeminiWorkerTests(_DeviceTestBase):
+    """Checkpoint 3: process_tasks support for ocr_capture (Gemini-only) and teacher-review protection."""
+
+    def setUp(self):
+        super().setUp()
+        import tempfile
+        self._tmp_media = tempfile.TemporaryDirectory()
+        self._media_override = override_settings(MEDIA_ROOT=self._tmp_media.name)
+        self._media_override.enable()
+
+    def tearDown(self):
+        self._media_override.disable()
+        self._tmp_media.cleanup()
+        super().tearDown()
+
+    def _create_capture_with_image(self):
+        img = SimpleUploadedFile('board_cp3.jpg', _real_jpeg_bytes(), content_type='image/jpeg')
+        capture = Capture.objects.create(session=self.session, image=img)
+        return capture
+
+    def _run_worker_once(self):
+        from django.core.management import call_command
+        call_command('process_tasks', once=True)
+
+    def test_ocr_capture_worker_runs_cleaning_and_gemini_only(self):
+        from unittest.mock import patch
+        from apps.core.tasks import ensure_capture_ocr_task
+
+        capture = self._create_capture_with_image()
+        task = ensure_capture_ocr_task(capture)
+        self.assertEqual(task.attempt, 0)
+
+        with patch('apps.core.processing_service.run_gemini_ocr', return_value={
+            'text': 'E = mc^2',
+            'engine': 'gemini',
+            'model': 'gemini-3.1-flash-lite',
+        }) as mock_gemini, patch('apps.core.processing_service.run_ocr') as mock_tesseract:
+            self._run_worker_once()
+
+        mock_gemini.assert_called_once()
+        mock_tesseract.assert_not_called()
+
+        task.refresh_from_db()
+        capture.refresh_from_db()
+
+        self.assertEqual(task.status, 'completed')
+        self.assertEqual(task.attempt, 1)
+        self.assertEqual(task.stage, 'done')
+        self.assertEqual(task.progress, 100)
+        self.assertIsNotNone(task.gemini_started_at)
+        self.assertIsNotNone(task.gemini_finished_at)
+        self.assertIsNotNone(task.result_saved_at)
+        self.assertIsNotNone(task.completed_at)
+
+        self.assertEqual(capture.status, 'done')
+        self.assertEqual(capture.ocr_engine, 'gemini')
+        self.assertEqual(capture.original_extracted_text, 'E = mc^2')
+        self.assertEqual(capture.extracted_text, 'E = mc^2')
+        self.assertFalse(capture.text_reviewed)
+        self.assertTrue(bool(capture.cleaned_image))
+
+    def test_ocr_capture_gemini_failure_does_not_fallback_to_tesseract_and_sanitizes_error(self):
+        from unittest.mock import patch
+        from apps.core.tasks import ensure_capture_ocr_task
+
+        capture = self._create_capture_with_image()
+        task = ensure_capture_ocr_task(capture)
+
+        with patch(
+            'apps.core.processing_service.run_gemini_ocr',
+            side_effect=RuntimeError('API failed at https://secret.example.com?key=AIzaSySecret123456789012345'),
+        ), patch('apps.core.processing_service.run_ocr') as mock_tesseract:
+            self._run_worker_once()
+
+        mock_tesseract.assert_not_called()
+        task.refresh_from_db()
+        capture.refresh_from_db()
+
+        self.assertEqual(task.status, 'failed')
+        self.assertEqual(task.attempt, 1)
+        self.assertEqual(task.stage, 'failed')
+        self.assertIsNotNone(task.gemini_finished_at)
+        self.assertNotIn('AIzaSySecret', task.error_message)
+        self.assertNotIn('secret.example.com', task.error_message)
+
+        self.assertEqual(capture.status, 'failed')
+        self.assertEqual(capture.ocr_engine, 'gemini')
+        self.assertNotIn('AIzaSySecret', capture.error_message)
+        self.assertEqual(ProcessingTask.objects.filter(capture=capture, task_type='ocr_capture').count(), 1)
+
+    def test_ocr_capture_missing_image_fails_cleanly(self):
+        from apps.core.tasks import ensure_capture_ocr_task
+
+        capture = Capture.objects.create(session=self.session, image='board_images/nonexistent_cp3.jpg')
+        task = ensure_capture_ocr_task(capture)
+
+        self._run_worker_once()
+
+        task.refresh_from_db()
+        capture.refresh_from_db()
+        self.assertEqual(task.status, 'failed')
+        self.assertEqual(capture.status, 'failed')
+
+    def test_teacher_reviewed_blank_text_is_not_overwritten_by_worker(self):
+        from unittest.mock import patch
+        from apps.core.tasks import ensure_capture_ocr_task
+
+        capture = self._create_capture_with_image()
+        capture.extracted_text = ''
+        capture.text_reviewed = True
+        capture.save(update_fields=['extracted_text', 'text_reviewed'])
+        task = ensure_capture_ocr_task(capture)
+
+        with patch('apps.core.processing_service.run_gemini_ocr', return_value={
+            'text': 'Detected board text',
+            'engine': 'gemini',
+            'model': 'gemini-3.1-flash-lite',
+        }):
+            self._run_worker_once()
+
+        capture.refresh_from_db()
+        task.refresh_from_db()
+        self.assertEqual(task.status, 'completed')
+        self.assertEqual(capture.original_extracted_text, 'Detected board text')
+        self.assertEqual(capture.extracted_text, '')
+        self.assertTrue(capture.text_reviewed)
+
+    def test_concurrent_teacher_edit_during_gemini_ocr_is_preserved(self):
+        from unittest.mock import patch
+        from apps.core.tasks import ensure_capture_ocr_task
+
+        capture = self._create_capture_with_image()
+        task = ensure_capture_ocr_task(capture)
+
+        def simulate_teacher_edit(*args, **kwargs):
+            res = self.client.patch(
+                f'/api/captures/{capture.id}/',
+                {'extracted_text': 'Teacher edited while worker ran'},
+                format='json',
+            )
+            self.assertEqual(res.status_code, 200)
+            return {'text': 'Stale Gemini output', 'engine': 'gemini', 'model': 'gemini-3.1-flash-lite'}
+
+        with patch('apps.core.processing_service.run_gemini_ocr', side_effect=simulate_teacher_edit):
+            self._run_worker_once()
+
+        capture.refresh_from_db()
+        self.assertTrue(capture.text_reviewed)
+        self.assertEqual(capture.extracted_text, 'Teacher edited while worker ran')
+        self.assertEqual(capture.original_extracted_text, 'Stale Gemini output')
+
+    def test_retry_reuses_same_ocr_task_and_increments_attempt(self):
+        from unittest.mock import patch
+        from apps.core.tasks import ensure_capture_ocr_task
+
+        capture = self._create_capture_with_image()
+        task = ensure_capture_ocr_task(capture)
+
+        with patch('apps.core.processing_service.run_gemini_ocr', side_effect=RuntimeError('Transient failure')):
+            self._run_worker_once()
+
+        task.refresh_from_db()
+        self.assertEqual(task.status, 'failed')
+        self.assertEqual(task.attempt, 1)
+
+        task.status = 'pending'
+        task.stage = 'queued'
+        task.error_message = ''
+        task.error_summary = ''
+        task.save(update_fields=['status', 'stage', 'error_message', 'error_summary'])
+
+        with patch('apps.core.processing_service.run_gemini_ocr', return_value={
+            'text': 'Recovered text',
+            'engine': 'gemini',
+            'model': 'gemini-3.1-flash-lite',
+        }):
+            self._run_worker_once()
+
+        task.refresh_from_db()
+        capture.refresh_from_db()
+        self.assertEqual(task.status, 'completed')
+        self.assertEqual(task.attempt, 2)
+        self.assertEqual(capture.extracted_text, 'Recovered text')
+        self.assertEqual(ProcessingTask.objects.filter(capture=capture, task_type='ocr_capture').count(), 1)
+
+    def test_unknown_task_type_fails_without_succeeding(self):
+        task = ProcessingTask.objects.create(
+            session=self.session,
+            task_type='unknown_type',
+            status='pending',
+        )
+        self._run_worker_once()
+        task.refresh_from_db()
+        self.assertEqual(task.status, 'failed')
+        self.assertIn('Unknown task type', task.error_message)
