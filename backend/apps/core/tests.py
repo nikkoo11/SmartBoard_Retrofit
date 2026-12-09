@@ -293,8 +293,8 @@ class ManualUploadRegressionTests(_DeviceTestBase):
         res = self.client.post('/api/sessions/%d/generate-pdf/' % self.session.id)
         self.assertEqual(res.status_code, 201)
         self.session.refresh_from_db()
-        # Session is in processing state (async processing not yet complete)
-        self.assertEqual(self.session.status, 'processing')
+        # The teacher's cumulative PDF POST now owns finalization.
+        self.assertEqual(self.session.status, 'finalized')
 
 @override_settings(DEVICE_TOKEN=DEVICE_TOKEN)
 class CaptureStatusTests(_DeviceTestBase):

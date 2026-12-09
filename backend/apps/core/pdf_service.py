@@ -1,4 +1,6 @@
 import os
+import logging
+from uuid import uuid4
 from io import BytesIO
 from reportlab.lib.pagesizes import letter
 from reportlab.pdfgen import canvas
@@ -6,6 +8,7 @@ from reportlab.lib.utils import ImageReader
 from django.conf import settings
 from django.core.files.base import ContentFile
 from django.db import transaction
+from django.utils import timezone
 from rest_framework.exceptions import APIException, ValidationError
 from .models import LessonSession, PdfDocument
 
@@ -14,9 +17,7 @@ class PdfNotReady(APIException):
     status_code = 409
 
 
-@transaction.atomic
-def archive_session_pdf(session):
-    session = LessonSession.objects.select_for_update().get(pk=session.pk)
+def _ready_captures(session):
     captures = list(session.captures.select_for_update().order_by('created_at', 'pk'))
     if not captures:
         raise ValidationError({'detail': 'This session has no captures yet.'})
@@ -34,6 +35,51 @@ def archive_session_pdf(session):
         raise PdfNotReady('Review and save the text for each failed capture first.')
     if settings.OCR_UPLOAD_TRIGGER_ENABLED and any(c.status != 'done' for c in captures):
         raise PdfNotReady('Some captures still need processing.')
+    return captures
+
+
+def finalize_session_pdf(session):
+    """Publish a new teacher final PDF and completion metadata in one commit."""
+    storage = PdfDocument._meta.get_field('file').storage
+    new_name = None
+    try:
+        with transaction.atomic(durable=True):
+            session = LessonSession.objects.select_for_update().get(pk=session.pk)
+            existing = session.pdfs.filter(capture__isnull=True).first()
+            if existing or session.status == 'finalized' or session.pdf_generated:
+                if (session.status == 'finalized' and session.pdf_generated
+                        and session.processing_status == 'completed' and session.processing_completed_at
+                        and existing and existing.file and storage.exists(existing.file.name)
+                        and storage.size(existing.file.name) > 0):
+                    return existing, False
+                raise PdfNotReady('Existing PDF or finalization metadata is inconsistent; no changes made.')
+            captures = _ready_captures(session)
+            session.status = 'finalized'  # Render intended status; not yet persisted.
+            content = ContentFile(build_session_pdf(session, captures))
+            name = 'pdfs/session_%s_%s.pdf' % (session.pk, uuid4().hex)
+            if storage.exists(name):
+                raise PdfNotReady('PDF storage name conflict; no changes made.')
+            new_name = name
+            new_name = storage.save(name, content)
+            pdf = PdfDocument.objects.create(session=session, file=new_name)
+            session.processing_status = 'completed'
+            session.pdf_generated = True
+            session.processing_completed_at = timezone.now()
+            session.save(update_fields=['status', 'processing_status', 'pdf_generated', 'processing_completed_at'])
+    except Exception:
+        if new_name:
+            try:
+                storage.delete(new_name)
+            except Exception:
+                logging.getLogger(__name__).exception('Could not remove uncommitted final PDF %s', new_name)
+        raise
+    return pdf, True
+
+
+@transaction.atomic
+def archive_session_pdf(session):
+    session = LessonSession.objects.select_for_update().get(pk=session.pk)
+    captures = _ready_captures(session)
     pdf = PdfDocument.objects.filter(session=session, capture__isnull=True).order_by('-created_at').first()
     created = pdf is None
     if created:

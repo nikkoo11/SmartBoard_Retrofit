@@ -110,7 +110,7 @@ test('all pages sync, polling preserves edits, PDF saves only the edited blank',
   assert.equal(page.extractedDrafts[1], 'New backend OCR')
   assert.equal(page.extractedDrafts[21], '')
   await page.generateFinalPdf()
-  assert.deepEqual(calls, [['patch', 21, ''], 'pdf', 'finalize'])
+  assert.deepEqual(calls, [['patch', 21, ''], 'pdf'])
 })
 
 test('failed save retains draft and stops generation', async () => {

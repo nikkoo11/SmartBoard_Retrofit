@@ -749,15 +749,14 @@ async function generateFinalPdf() {
     if (id !== selectedSession.value) throw new Error('The selected session changed.')
 
     // Generate one PDF for the entire session
-    await api.generatePdf(selectedSession.value)
+    await api.generatePdf(id)
+    if (id !== selectedSession.value) return
 
-    // Mark the session finalized only after PDF succeeds
-    await api.updateSession(selectedSession.value, {
-      status: 'finalized'
-    })
-
-    await fetchSessionObj(selectedSession.value)
-    await fetchCaptures(selectedSession.value, true)
+    await fetchSessionObj(id)
+    if (id !== selectedSession.value) return
+    if (!sessionObj.value || !await fetchCaptures(id, true)) {
+      throw new Error('PDF generated, but the session view could not be refreshed.')
+    }
 
     finalizeMsg.value = 'Session finalized and PDF generated successfully.'
 

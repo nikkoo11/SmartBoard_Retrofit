@@ -35,7 +35,7 @@ import cv2
 from .models import Course, CourseMeeting, LessonSession, Capture, PdfDocument, CameraState, CaptureCommand, ProcessingTask, StudentProfile, TeacherProfile, Notification, SectionEnrollmentCode
 from .serializers import (CourseSerializer, CourseMeetingSerializer, LessonSessionSerializer,
                           CaptureSerializer, PdfDocumentSerializer, NotificationSerializer)
-from .pdf_service import archive_session_pdf, build_capture_pdf
+from .pdf_service import archive_session_pdf, build_capture_pdf, finalize_session_pdf
 from .ocr_service import run_ocr, run_gemini_ocr, _sanitize_error
 from .cleaning_service import clean_for_ocr, clean_board_image, find_text_region
 from .processing_service import process_session_automatically, retry_session_processing, SessionProcessingError
@@ -256,7 +256,7 @@ class LessonSessionViewSet(OwnedQuerysetMixin, viewsets.ModelViewSet):
     @action(detail=True, methods=['post'], url_path='generate-pdf')
     def generate_pdf(self, request, pk=None):
         session = self.get_object()
-        pdf_doc, created = archive_session_pdf(session)
+        pdf_doc, created = finalize_session_pdf(session)
         serializer = PdfDocumentSerializer(pdf_doc, context={'request': request})
         return Response(serializer.data, status=status.HTTP_201_CREATED if created else status.HTTP_200_OK)
 

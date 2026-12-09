@@ -1,8 +1,11 @@
 from tempfile import TemporaryDirectory
+from pathlib import Path
 from unittest.mock import patch
 
 from django.core.files.uploadedfile import SimpleUploadedFile
 from django.test import override_settings
+from django.conf import settings
+from django.db import DatabaseError
 from reportlab import rl_config
 
 from .cleaning_service import clean_board_image
@@ -82,17 +85,97 @@ class ReviewIntegrationTests(_DeviceTestBase):
         self.assertEqual(first.original_extracted_text, '')
         with patch.object(rl_config, 'pageCompression', 0):
             self.assertEqual(self.client.post(url).status_code, 201)
-            self.assertEqual(self.client.post(url).status_code, 200)
+            self.session.refresh_from_db()
+            completed = self.session.processing_completed_at
+            self.assertIsNotNone(completed)
+            self.assertEqual((self.session.status, self.session.processing_status, self.session.pdf_generated),
+                             ('finalized', 'completed', True))
+            with patch('apps.core.pdf_service.build_session_pdf', side_effect=AssertionError):
+                self.assertEqual(self.client.post(url).status_code, 200)
+            self.session.refresh_from_db()
+            self.assertEqual(self.session.processing_completed_at, completed)
         pdf = self.session.pdfs.get(capture__isnull=True)
         with pdf.file.open('rb') as stream:
             content = stream.read()
         self.assertIn(b'(Latest teacher correction) Tj', content)
+        self.assertIn(b'(Status: finalized) Tj', content)
         self.assertNotIn(b'Earlier correction', content)
         self.assertNotIn(b'No text extracted', content)
         self.assertEqual(content.count(b'(Board page) Tj'), 19)
         single.refresh_from_db()
         self.assertEqual(single.file.name, 'pdfs/single.pdf')
         self.assertEqual(self.session.pdfs.count(), 2)
+
+    def test_teacher_finalization_failures_do_not_publish(self):
+        from .models import LessonSession
+        self.session.status = 'processing'
+        self.session.save()
+        Capture.objects.create(session=self.session, status='done')
+        directory = Path(settings.MEDIA_ROOT) / 'pdfs'
+        directory.mkdir()
+        prior = directory / 'prior.pdf'
+        prior.write_bytes(b'prior')
+        storage = PdfDocument._meta.get_field('file').storage
+
+        def partial_write(name, content):
+            Path(storage.path(name)).write_bytes(b'partial')
+            raise OSError('storage failed')
+
+        url = f'/api/sessions/{self.session.pk}/generate-pdf/'
+        for failure in (patch('apps.core.pdf_service.build_session_pdf', side_effect=OSError),
+                        patch.object(storage, 'save', side_effect=partial_write),
+                        patch.object(LessonSession, 'save', side_effect=DatabaseError)):
+            with failure, self.assertRaises((DatabaseError, OSError)):
+                self.client.post(url)
+            self.session.refresh_from_db()
+            self.assertEqual(self.session.status, 'processing')
+            self.assertFalse(self.session.pdf_generated)
+            self.assertIsNone(self.session.processing_completed_at)
+            self.assertFalse(self.session.pdfs.exists())
+            self.assertEqual(list(directory.iterdir()), [prior])
+            self.assertEqual(prior.read_bytes(), b'prior')
+
+    def test_inconsistent_historical_archive_is_not_rewritten(self):
+        self.session.status = 'finalized'
+        self.session.processing_status = 'awaiting_review'
+        self.session.save()
+        pdf = PdfDocument.objects.create(session=self.session, file='pdfs/historical.pdf')
+        with patch('apps.core.pdf_service.build_session_pdf', side_effect=AssertionError):
+            response = self.client.post(f'/api/sessions/{self.session.pk}/generate-pdf/')
+        self.assertEqual(response.status_code, 409)
+        self.session.refresh_from_db()
+        self.assertFalse(self.session.pdf_generated)
+        self.assertEqual(self.session.processing_status, 'awaiting_review')
+        self.assertEqual(self.session.pdfs.get().file.name, pdf.file.name)
+
+    def test_teacher_final_pdf_preserves_two_reviewed_captures(self):
+        from rest_framework.test import APIClient
+        self.client.post(f'/api/sessions/{self.session.pk}/arm/')
+        a, b = self.upload(), self.upload()
+        with patch('apps.core.processing_service.run_gemini_ocr', return_value={'text': 'Original'}):
+            for capture in (a, b):
+                Command().process_pending_tasks()
+        self.review(a, 'Reviewed A')
+        self.review(b, '')
+        self.client.post('/api/device/end-session/', **self.auth)
+        self.session.refresh_from_db()
+        ended = self.session.ended_at
+        tasks = list(self.session.processing_tasks.values())
+        url = f'/api/sessions/{self.session.pk}/generate-pdf/'
+        self.assertEqual(APIClient().post(url).status_code, 403)
+        with patch.object(rl_config, 'pageCompression', 0):
+            self.assertEqual(self.client.post(url).status_code, 201)
+        with self.session.pdfs.get().file.open('rb') as stream:
+            content = stream.read()
+        self.assertIn(b'(Reviewed A) Tj', content)
+        self.assertEqual(content.count(b'(Cleaned image'), 2)
+        self.assertNotIn(b'No text extracted', content)
+        self.session.refresh_from_db()
+        self.assertEqual(self.session.ended_at, ended)
+        self.assertEqual(list(self.session.processing_tasks.values()), tasks)
+        self.assertEqual(list(self.session.captures.order_by('pk').values_list(
+            'original_extracted_text', 'extracted_text', 'text_reviewed')),
+            [('Original', 'Reviewed A', True), ('Original', '', True)])
 
     def test_device_finalize_checks_readiness_before_committing_disarm(self):
         self.client.post(f'/api/sessions/{self.session.pk}/arm/')
@@ -294,6 +377,40 @@ class RetryOwnershipTests(_DeviceTestBase):
 
 
 from django.test import TransactionTestCase
+
+
+@override_settings(OCR_UPLOAD_TRIGGER_ENABLED=True)
+class FinalizationConcurrencyTests(TransactionTestCase):
+    def test_simultaneous_teacher_requests_publish_once(self):
+        from concurrent.futures import ThreadPoolExecutor
+        from threading import Barrier
+        from django.contrib.auth import get_user_model
+        from django.db import connections
+        from django.utils import timezone
+        from rest_framework.test import APIClient
+        from .models import Course, LessonSession, TeacherProfile
+
+        self.enterContext(override_settings(MEDIA_ROOT=self.enterContext(TemporaryDirectory())))
+        owner = get_user_model().objects.create_user(username='finalizer')
+        TeacherProfile.objects.create(user=owner, approval_status='approved')
+        session = LessonSession.objects.create(owner=owner, course=Course.objects.create(code='PDF'),
+                                              date=timezone.localdate(), status='processing')
+        Capture.objects.create(session=session, status='done')
+        barrier = Barrier(2, timeout=10)
+
+        def publish(_):
+            try:
+                client = APIClient()
+                client.force_authenticate(owner)
+                barrier.wait()
+                return client.post(f'/api/sessions/{session.pk}/generate-pdf/').status_code
+            finally:
+                connections.close_all()
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            self.assertCountEqual(pool.map(publish, range(2)), [201, 200])
+        self.assertEqual(session.pdfs.count(), 1)
+        self.assertEqual(len(list(Path(settings.MEDIA_ROOT).rglob('*.pdf'))), 1)
 
 
 @override_settings(OCR_UPLOAD_TRIGGER_ENABLED=True)
