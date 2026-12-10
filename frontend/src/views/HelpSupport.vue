@@ -103,7 +103,7 @@ function toggle(i) { openFaq.value = openFaq.value === i ? null : i }
     <!-- About -->
     <div class="card">
       <div class="section-title">About</div>
-      <div style="font-size:.9375rem; font-weight:500; color:var(--text); margin-bottom:.375rem;">SmartBoard Retrofit</div>
+      <div style="font-size:.9375rem; font-weight:500; color:var(--text); margin-bottom:.375rem;">Whiteboard Retrofit</div>
       <div style="font-size:.875rem; color:var(--muted); margin-bottom:.5rem;">An IoT-based low-cost whiteboard-to-PDF digitizer with edge computer vision and AI-assisted OCR.</div>
       <div style="font-size:.8125rem; color:var(--muted);">Stack: Vue 3 · Vite · Tailwind CSS · Django REST Framework · PostgreSQL · ReportLab · Tesseract · Gemini API</div>
     </div>

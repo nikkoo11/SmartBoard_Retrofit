@@ -1,14 +1,16 @@
 <template>
   <div class="layout" :class="{ 'layout--public': isPublic }">
+    <a v-if="!isPublic && !drawerOpen" class="skip-content" href="#workspace-main" @click.prevent="mainArea?.focus()">Skip to content</a>
     <AppSidebar
       v-if="!isPublic"
       :unread-count="unreadCount"
       :auth-error="authError"
       @toggle-notifications="notificationPanelOpen = !notificationPanelOpen"
+      @drawer-change="drawerOpen = $event"
       @logout="handleLogout"
     />
 
-    <main :class="['main', { 'main--public': isPublic }]">
+    <main id="workspace-main" ref="mainArea" :inert="drawerOpen && !isPublic" tabindex="-1" :class="['main', { 'main--public': isPublic }]">
       <router-view />
     </main>
 
@@ -30,6 +32,8 @@ import { api } from './services/api.js'
 import AppSidebar from './components/AppSidebar.vue'
 import NotificationPanel from './components/NotificationPanel.vue'
 
+const mainArea = ref(null)
+const drawerOpen = ref(false)
 const route = useRoute()
 const router = useRouter()
 const isPublic = computed(() => !!route.meta.public)
@@ -87,3 +91,27 @@ watch(isPublic, (isPub) => {
   document.body.classList.toggle('public-page', isPub)
 })
 </script>
+
+<style scoped>
+.layout:not(.layout--public) {
+  background: #f4f7fa;
+}
+.main:not(.main--public) {
+  padding: clamp(1rem, 2.4vw, 2.5rem);
+  max-width: 100rem;
+  margin-inline: auto;
+}
+.skip-content {
+  position: fixed;
+  inset: .5rem auto auto .5rem;
+  transform: translateY(-180%);
+  z-index: 60;
+  background: white;
+  padding: .6rem 1rem;
+  border-radius: .4rem;
+}
+.skip-content:focus { transform: none; }
+@media (max-width: 768px) {
+  .main:not(.main--public) { padding: 4.5rem 1rem 1rem; }
+}
+</style>

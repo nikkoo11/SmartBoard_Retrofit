@@ -7,11 +7,11 @@
         <div class="login-brand-icon" aria-hidden="true">
           <Monitor :size="20" />
         </div>
-        <div class="login-brand-name">SmartBoard</div>
+        <div class="login-brand-name">Whiteboard Retrofit</div>
       </div>
 
       <!-- Heading -->
-      <h2 class="login-heading">Log in to your SmartBoard account</h2>
+      <h2 class="login-heading">Log in to your Whiteboard Retrofit account</h2>
 
       <!-- Account created notice (shown after student registration) -->
       <div v-if="accountCreated" class="login-notice" role="status">

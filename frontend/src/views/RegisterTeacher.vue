@@ -32,7 +32,7 @@ async function handleSubmit(payload) {
         <div class="login-brand-icon" aria-hidden="true">
           <Monitor :size="20" />
         </div>
-        <div class="login-brand-name">SmartBoard</div>
+        <div class="login-brand-name">Whiteboard Retrofit</div>
       </div>
 
       <!-- Heading -->

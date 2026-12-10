@@ -10,7 +10,7 @@ import { Monitor, GraduationCap, BookOpen, ChevronRight } from 'lucide-vue-next'
         <div class="choose-brand-icon" aria-hidden="true">
           <Monitor :size="20" />
         </div>
-        <div class="choose-brand-name">SmartBoard</div>
+        <div class="choose-brand-name">Whiteboard Retrofit</div>
       </div>
 
       <!-- Heading -->

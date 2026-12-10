@@ -1,5 +1,5 @@
 <script setup>
-import { computed, ref, watch } from 'vue'
+import { computed, nextTick, ref, watch, onMounted, onBeforeUnmount } from 'vue'
 import { useRoute } from 'vue-router'
 import {
   Monitor,
@@ -23,27 +23,56 @@ const props = defineProps({
   },
 })
 
-const emit = defineEmits(['toggle-notifications', 'logout'])
+const emit = defineEmits(['toggle-notifications', 'logout', 'drawer-change'])
 
 const route = useRoute()
 const { user, role, isAuthenticated, loading } = useAuth()
 
 const mobileOpen = ref(false)
+watch(mobileOpen, open => emit('drawer-change', open), { flush: 'sync' })
 const COLLAPSE_KEY = 'smartboard_sidebar_collapsed'
-const collapsed = ref(false)
+const desktopCollapsed = ref(false)
+const compactViewport = window.matchMedia('(max-width: 768px)')
+const mobile = ref(compactViewport.matches)
+const collapsed = computed(() => !mobile.value && desktopCollapsed.value)
+const menuButton = ref(null)
+
+function syncViewport(event) {
+  mobile.value = event.matches
+  mobileOpen.value = false
+}
+function dismissDrawer(event) {
+  if (mobileOpen.value && event.key === 'Escape') {
+    closeMobile()
+    menuButton.value?.focus()
+  }
+}
+onMounted(() => {
+  compactViewport.addEventListener('change', syncViewport)
+  window.addEventListener('keydown', dismissDrawer)
+})
+onBeforeUnmount(() => {
+  emit('drawer-change', false)
+  compactViewport.removeEventListener('change', syncViewport)
+  window.removeEventListener('keydown', dismissDrawer)
+})
 
 try {
-  collapsed.value = localStorage.getItem(COLLAPSE_KEY) === '1'
+  desktopCollapsed.value = localStorage.getItem(COLLAPSE_KEY) === '1'
 } catch {}
 
 function toggleCollapse() {
-  collapsed.value = !collapsed.value
+  desktopCollapsed.value = !collapsed.value
   try {
     localStorage.setItem(COLLAPSE_KEY, collapsed.value ? '1' : '0')
   } catch {}
 }
 
-function focusSection() {
+async function handleNavigation(item) {
+  const wasOpen = mobileOpen.value
+  closeMobile()
+  if (item.to !== route.fullPath || route.hash !== '#my-section') return
+  if (wasOpen) await nextTick()
   document.getElementById('my-section')?.focus()
 }
 
@@ -109,10 +138,12 @@ function onLogout() {
   <!-- Mobile drawer toggle -->
   <button
     type="button"
+    ref="menuButton"
+    aria-controls="workspace-navigation"
     class="sb-mobile-toggle"
     @click="mobileOpen = !mobileOpen"
     :aria-expanded="mobileOpen"
-    aria-label="Toggle navigation"
+    :aria-label="mobileOpen ? 'Close navigation' : 'Open navigation'"
   >
     <X v-if="mobileOpen" :size="18" aria-hidden="true" />
     <Menu v-else :size="18" aria-hidden="true" />
@@ -121,6 +152,8 @@ function onLogout() {
 
   <!-- Sidebar -->
   <aside
+    id="workspace-navigation"
+    :inert="mobile && !mobileOpen"
     class="sb-sidebar"
     :class="{ 'sb-sidebar--collapsed': collapsed, 'sb-sidebar--open': mobileOpen }"
     aria-label="Primary navigation"
@@ -132,8 +165,8 @@ function onLogout() {
           <Monitor :size="20" />
         </div>
         <div v-show="!collapsed" class="sb-brand-text">
-          <div class="sb-brand-name">SmartBoard</div>
-          <div class="sb-brand-sub">Retrofit System</div>
+          <div class="sb-brand-name">Whiteboard Retrofit</div>
+          <div class="sb-brand-sub">{{ roleLabel }}</div>
         </div>
       </div>
 
@@ -156,10 +189,11 @@ function onLogout() {
         <router-link
           v-if="item.to"
           :to="item.to"
+          :aria-label="item.label"
           class="sb-item"
           :class="{ 'sb-item--active': isActive(item) }"
           :title="collapsed ? item.label : undefined"
-          @click="closeMobile(); if (item.to === route.fullPath && route.hash === '#my-section') focusSection()"
+          @click="handleNavigation(item)"
         >
           <component :is="item.icon" :size="18" class="sb-item-icon" aria-hidden="true" />
           <span v-show="!collapsed" class="sb-item-label">{{ item.label }}</span>
@@ -231,10 +265,10 @@ function onLogout() {
 
 <style scoped>
 .sb-sidebar {
-  width: 260px;
+  width: 272px;
   flex-shrink: 0;
-  background: #ffffff;
-  border-right: 1px solid #e2e8f0;
+  background: #102541;
+  border-right: 1px solid #344963;
   padding: 1rem .75rem;
   display: flex;
   flex-direction: column;
@@ -261,7 +295,7 @@ function onLogout() {
   justify-content: space-between;
   gap: .5rem;
   padding: .25rem .25rem .875rem;
-  border-bottom: 1px solid #e2e8f0;
+  border-bottom: 1px solid #344963;
 }
 
 .sb-sidebar--collapsed .sb-header {
@@ -281,7 +315,7 @@ function onLogout() {
   width: 36px;
   height: 36px;
   border-radius: .5rem;
-  background: #1e3a8a;
+  background: #315a88;
   color: #ffffff;
   display: flex;
   align-items: center;
@@ -296,7 +330,7 @@ function onLogout() {
 .sb-brand-name {
   font-size: 1rem;
   font-weight: 700;
-  color: #1e3a8a;
+  color: #d8e6f4;
   letter-spacing: -.02em;
   line-height: 1.2;
   white-space: nowrap;
@@ -304,7 +338,7 @@ function onLogout() {
 
 .sb-brand-sub {
   font-size: .7rem;
-  color: #64748b;
+  color: #b1c1d4;
   line-height: 1.2;
   white-space: nowrap;
 }
@@ -314,9 +348,9 @@ function onLogout() {
   height: 32px;
   padding: 0;
   border-radius: .375rem;
-  border: 1px solid #e2e8f0;
-  background: #ffffff;
-  color: #1e3a8a;
+  border: 1px solid #344963;
+  background: #203a58;
+  color: #d8e6f4;
   display: inline-flex;
   align-items: center;
   justify-content: center;
@@ -326,7 +360,7 @@ function onLogout() {
 }
 
 .sb-collapse-btn:hover {
-  background: #f1f5f9;
+  background: #294561;
   border-color: #cbd5e1;
 }
 
@@ -348,7 +382,7 @@ function onLogout() {
   border-radius: .5rem;
   border: none;
   background: transparent;
-  color: #1e3a8a;
+  color: #d8e6f4;
   font-family: inherit;
   font-size: .875rem;
   font-weight: 500;
@@ -365,14 +399,14 @@ function onLogout() {
 }
 
 .sb-item:hover:not(:disabled):not(.sb-item--active) {
-  background: #eff6ff;
-  color: #1e3a8a;
+  background: #233f5e;
+  color: #d8e6f4;
   text-decoration: none;
 }
 
 .sb-item--active,
 .sb-item--active:hover {
-  background: #1e3a8a;
+  background: #315a88;
   color: #ffffff;
   font-weight: 600;
   text-decoration: none;
@@ -431,7 +465,7 @@ function onLogout() {
 .sb-footer {
   margin-top: auto;
   padding-top: .75rem;
-  border-top: 1px solid #e2e8f0;
+  border-top: 1px solid #344963;
   display: flex;
   flex-direction: column;
   gap: .5rem;
@@ -454,8 +488,8 @@ function onLogout() {
   width: 32px;
   height: 32px;
   border-radius: 999px;
-  background: #dbeafe;
-  color: #1e3a8a;
+  background: #28496b;
+  color: #d8e6f4;
   display: flex;
   align-items: center;
   justify-content: center;
@@ -472,7 +506,7 @@ function onLogout() {
 .sb-user-name {
   font-size: .84rem;
   font-weight: 600;
-  color: #172b4d;
+  color: #edf3fa;
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
@@ -482,7 +516,7 @@ function onLogout() {
 .sb-user-role {
   font-size: .72rem;
   font-weight: 500;
-  color: #64748b;
+  color: #b1c1d4;
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
@@ -491,11 +525,11 @@ function onLogout() {
 
 .sb-logout-wrap {
   padding-top: .375rem;
-  border-top: 1px solid #f1f5f9;
+  border-top: 1px solid #344963;
 }
 
 .sb-item--logout {
-  color: #1e3a8a;
+  color: #d8e6f4;
 }
 
 .sb-item--logout:hover:not(:disabled) {
@@ -506,7 +540,7 @@ function onLogout() {
 .sb-error {
   margin: .25rem .5rem 0;
   font-size: .75rem;
-  color: #9b1c1c;
+  color: #ffbbbb;
 }
 
 /* Mobile drawer controls */
@@ -516,8 +550,8 @@ function onLogout() {
   top: .875rem;
   left: .875rem;
   z-index: 40;
-  background: #ffffff;
-  color: #1e3a8a;
+  background: #102541;
+  color: #ffffff;
   border: 1px solid #cbd5e1;
   padding: .45rem .75rem;
   border-radius: .5rem;
@@ -527,6 +561,11 @@ function onLogout() {
   font-size: .875rem;
   font-weight: 600;
   box-shadow: 0 1px 3px rgba(23, 43, 77, 0.08);
+}
+
+.sb-sidebar :focus-visible, .sb-mobile-toggle:focus-visible {
+  outline: 2px solid #80caff;
+  outline-offset: 2px;
 }
 
 .sb-backdrop {

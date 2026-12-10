@@ -69,7 +69,7 @@ onMounted(async () => {
     <div class="page-header flex items-center justify-between">
       <div>
         <h1>Dashboard</h1>
-        <p>Overview of your SmartBoard Retrofit system.</p>
+        <p>Overview of your Whiteboard Retrofit system.</p>
       </div>
       <div v-if="loading" class="flex items-center gap-2 text-sm" style="color:var(--muted)">
         <span class="spinner"></span> Loading…
