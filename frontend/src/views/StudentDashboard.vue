@@ -1,11 +1,8 @@
 <script setup>
 import { ref, onMounted, computed, watch, nextTick } from 'vue'
 import { useRoute } from 'vue-router'
-import { FileText, Download } from 'lucide-vue-next'
-import { api } from '../services/api.js'
-import { useAuth } from '../composables/useAuth.js'
-
-const { user } = useAuth()
+import { ArrowRight, BookOpen, Download, FileText, RefreshCw, Search } from 'lucide-vue-next'
+import { api, API_BASE } from '../services/api.js'
 
 const loading = ref(true)
 const error = ref('')
@@ -19,7 +16,7 @@ watch(() => route.hash, focusSection)
 onMounted(focusSection)
 const pdfs = ref([])
 const search = ref('')
-const refreshing = ref(false)
+const pdfBase = API_BASE.replace(/\/+$/, '') + '/pdfs/'
 
 // Join Section state
 const enrollmentCode = ref('')
@@ -42,19 +39,14 @@ async function fetchData() {
   error.value = ''
   try {
     const data = await api.pdfs()
-    pdfs.value = Array.isArray(data) ? data : data.results
-    if (!Array.isArray(pdfs.value)) throw new Error('Invalid materials list')
+    const list = Array.isArray(data) ? data : data.results
+    if (!Array.isArray(list)) throw new Error('Invalid materials list')
+    pdfs.value = list
   } catch {
     error.value = 'Learning materials are unavailable. Please retry.'
   } finally {
     loading.value = false
   }
-}
-
-async function refresh() {
-  refreshing.value = true
-  try { await fetchData() } catch {}
-  finally { refreshing.value = false }
 }
 
 // ---- Join Section -----------------------------------------------------------
@@ -75,7 +67,7 @@ async function handleJoinSection() {
     joinedCourse.value = result.course
     enrollmentSuccess.value = 'Successfully enrolled in section.'
     enrollmentLoading.value = false
-    // Refresh dashboard data so the newly joined section appears.
+    // The new enrollment may make more materials available.
     await fetchData()
     enrollmentCode.value = ''
   } catch (err) {
@@ -84,150 +76,137 @@ async function handleJoinSection() {
   }
 }
 
-function viewPdf(p) {
-  window.open(`/api/pdfs/${p.id}/download/`, '_blank')
-}
-function downloadPdf(p) {
-  const a = document.createElement('a')
-  a.href = `/api/pdfs/${p.id}/download/?download=1`
-  a.download = ''
-  a.target = '_blank'
-  document.body.appendChild(a)
-  a.click()
-  document.body.removeChild(a)
-}
-
 onMounted(fetchData)
 </script>
 
 <template>
-  <div class="sd-page">
-    <!-- Page header -->
-    <div class="page-header flex items-center justify-between">
+  <div class="student-home">
+    <header class="heading">
       <div>
         <h1>Student Dashboard</h1>
-        <p>Your section and learning materials.</p>
+        <p>Your classroom learning workspace.</p>
       </div>
-      <div v-if="loading || refreshing" class="flex items-center gap-2 text-sm" style="color:var(--muted)">
-        <span class="spinner" style="width:14px;height:14px;border-width:2px;"></span>
-        {{ refreshing ? 'Updating…' : 'Loading…' }}
+      <button class="btn control" :disabled="loading" @click="fetchData">
+        <RefreshCw aria-hidden="true" /> Refresh
+      </button>
+    </header>
+
+    <section id="my-section" ref="sectionPanel" class="section-card" tabindex="-1" aria-labelledby="section-title">
+      <div>
+        <BookOpen class="section-icon" aria-hidden="true" />
+        <h2 id="section-title">{{ joinedCourse ? 'My Section' : 'My Section / Join Section' }}</h2>
+        <p v-if="joinedCourse">{{ [joinedCourse.code, joinedCourse.name, joinedCourse.section].filter(Boolean).join(' · ') }}</p>
+        <p v-else id="join-hint">To join a section, enter the code from your professor or administrator.</p>
       </div>
-    </div>
-
-    <div v-if="error" class="alert alert-error">{{ error }}</div>
-
-    <!-- Welcome -->
-    <div v-if="user" class="card mb-6" style="padding:1.25rem 1.375rem; background:color-mix(in srgb,var(--accent) 8%,transparent); border-color:color-mix(in srgb,var(--accent) 30%,transparent);">
-      <div style="display:flex; align-items:flex-start; gap:1rem;">
-        <div style="width:40px;height:40px;border-radius:.5rem;background:var(--accent);color:var(--on-accent);display:flex;align-items:center;justify-content:center;flex-shrink:0;font-weight:700;font-size:1.125rem;">
-          {{ (user.display_name || user.username || 'U').charAt(0).toUpperCase() }}
+      <form v-if="!joinedCourse" novalidate @submit.prevent="handleJoinSection">
+        <label for="join-section-code">Enrollment code</label>
+        <div class="form-controls">
+          <input id="join-section-code" v-model="enrollmentCode" type="text" name="code"
+            required :disabled="enrollmentLoading" aria-describedby="join-hint"
+            placeholder="Enter enrollment code" />
+          <button type="submit" class="btn join" :disabled="enrollmentLoading || !enrollmentCode">
+            {{ enrollmentLoading ? 'Joining…' : 'Join Section' }}
+          </button>
         </div>
-        <div style="min-width:0;">
-          <div style="font-size:.875rem; font-weight:600; color:var(--text);">{{ user.display_name || user.username }}</div>
-          <div style="font-size:.8125rem; color:var(--muted);">Student &bull; {{ user.role || 'student' }}</div>
-        </div>
+      </form>
+      <p v-if="enrollmentError" class="feedback failure" role="alert">{{ enrollmentError }}</p>
+      <p v-if="enrollmentSuccess" class="feedback success" role="status">{{ enrollmentSuccess }}</p>
+    </section>
+
+    <section class="materials" aria-labelledby="materials-title">
+      <div class="heading">
+        <h2 id="materials-title">Learning Materials</h2>
+        <RouterLink class="archive" to="/archive" aria-label="View all learning materials">
+          View all <ArrowRight aria-hidden="true" />
+        </RouterLink>
       </div>
-    </div>
-
-    <div class="flex items-center gap-2 mb-4">
-      <input v-model="search" aria-label="Search learning materials" placeholder="Search materials by lesson or course" />
-      <button class="btn btn-secondary" @click="refresh" :disabled="loading">Refresh</button>
-    </div>
-
-
-    <div class="card mb-6" style="padding:0; overflow:hidden;">
-      <div style="display:flex; align-items:center; justify-content:space-between; padding:1rem 1.25rem; border-bottom:1px solid var(--border);">
-        <h2 style="font-size:.9375rem; font-weight:600; color:var(--text); margin:0;">Learning Materials</h2>
-        <p style="font-size:.8125rem; color:var(--muted); margin:0;">Download your lesson materials</p>
+      <div class="search-box">
+        <Search aria-hidden="true" />
+        <input v-model="search" type="search" aria-label="Search learning materials" placeholder="Search by lesson or course" />
       </div>
 
-      <p v-if="loading">Loading materials…</p>
-      <p v-else-if="error" role="status">Materials could not be displayed.</p>
-      <div v-else-if="!filteredPdfs.length" class="empty-state" style="padding:2rem 1rem;">
-        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/></svg>
-        <span>{{ pdfs.length ? 'No materials match your search.' : 'No learning materials are available to you yet.' }}</span>
+      <p v-if="loading" class="notice" role="status">Loading materials…</p>
+      <div v-else-if="error" class="notice">
+        <span role="alert">{{ error }}</span>
+        <button class="btn control" @click="fetchData">Retry</button>
       </div>
-
-      <ul v-else style="margin:0; padding:0; list-style:none; display:flex; flex-direction:column; gap:0;">
-        <li v-for="p in filteredPdfs" :key="p.id" style="display:flex; align-items:center; justify-content:space-between; gap:1rem; padding:.875rem 1.25rem; border-bottom:1px solid var(--border);">
-          <div style="min-width:0; flex:1;">
-            <div style="font-size:.875rem; font-weight:500; color:var(--text); overflow:hidden; text-overflow:ellipsis; white-space:nowrap;">{{ p.session_title || 'Untitled' }}</div>
-            <div style="font-size:.8125rem; color:var(--muted); margin-top:.125rem;">{{ p.course_name || '—' }} &bull; {{ formatDate(p.created_at) }}</div>
+      <p v-else-if="!filteredPdfs.length" class="notice" role="status">
+        {{ pdfs.length ? 'No materials match your search.' : 'No learning materials are available to you yet.' }}
+      </p>
+      <ul v-else>
+        <li v-for="pdf in filteredPdfs" :key="pdf.id">
+          <div class="document">
+            <span class="file-icon"><FileText aria-hidden="true" /></span>
+            <div>
+              <h3>{{ pdf.session_title || 'Untitled PDF' }}</h3>
+              <p>{{ [pdf.course_name, pdf.created_at && formatDate(pdf.created_at)].filter(Boolean).join(' · ') }}</p>
+            </div>
           </div>
-          <div style="display:flex; align-items:center; gap:.375rem; flex-shrink:0;">
-            <button class="btn btn-secondary btn-sm" @click="viewPdf(p)" title="View PDF">
-              <FileText style="width:13px;height:13px;" />
-            </button>
-            <button class="btn btn-secondary btn-sm" @click="downloadPdf(p)" title="Download PDF">
-              <Download style="width:13px;height:13px;" />
-            </button>
+          <div class="actions">
+            <a class="btn control" :href="pdfBase + pdf.id + '/download/'" target="_blank" rel="noopener"
+              :aria-label="'View PDF: ' + (pdf.session_title || 'Untitled PDF')">View</a>
+            <a class="btn control" :href="pdfBase + pdf.id + '/download/?download=1'" download
+              :aria-label="'Download PDF: ' + (pdf.session_title || 'Untitled PDF')">
+              <Download aria-hidden="true" /> Download
+            </a>
           </div>
         </li>
       </ul>
-    </div>
-
-    <div id="my-section" ref="sectionPanel" tabindex="-1" class="card mb-6" style="padding:0; overflow:hidden;">
-      <div style="display:flex; align-items:center; justify-content:space-between; padding:1rem 1.25rem; border-bottom:1px solid var(--border);">
-        <h2 style="font-size:.9375rem; font-weight:600; color:var(--text); margin:0;">My Section / Join Section</h2>
-        <p style="font-size:.8125rem; color:var(--muted); margin:0;">{{ joinedCourse ? [joinedCourse.code, joinedCourse.name, joinedCourse.section].filter(Boolean).join(' · ') : 'If you are not enrolled, enter your section code.' }}</p>
-      </div>
-      <div style="padding:1rem 1.25rem;">
-        <div v-if="enrollmentSuccess" class="alert alert-success" style="margin-bottom:1rem;">{{ enrollmentSuccess }}</div>
-        <div v-if="enrollmentError" class="alert alert-error" style="margin-bottom:1rem;">{{ enrollmentError }}</div>
-        <form v-if="!joinedCourse" @submit.prevent="handleJoinSection" class="login-form" novalidate>
-          <div class="field">
-            <label for="join-section-code" class="field-label">Enrollment Code</label>
-            <input
-              id="join-section-code"
-              v-model="enrollmentCode"
-              type="text"
-              name="code"
-              required
-              class="field-input"
-              :disabled="enrollmentLoading"
-              placeholder="Enter enrollment code"
-            />
-          </div>
-          <p style="font-size:.8125rem; color:var(--muted); margin:.25rem 0 1rem;">
-            Enter the enrollment code provided by your professor or administrator.
-          </p>
-          <button
-            type="submit"
-            class="btn btn-primary"
-            :disabled="enrollmentLoading || !enrollmentCode"
-          >
-            <span v-if="enrollmentLoading" class="spinner" style="width:14px;height:14px;border-width:2px;"></span>
-            <span v-else>Join Section</span>
-          </button>
-        </form>
-      </div>
-    </div>
-
-    <!-- Student profile -->
-    <div v-if="user" class="card" style="padding:0; overflow:hidden;">
-      <div style="padding:1rem 1.25rem; border-bottom:1px solid var(--border);">
-        <h2 style="font-size:.9375rem; font-weight:600; color:var(--text); margin:0;">Student Profile</h2>
-      </div>
-      <div style="padding:1rem 1.25rem;">
-        <div style="display:flex; flex-direction:column; gap:.5rem;">
-          <div style="display:flex; align-items:center; gap:.75rem;">
-            <span style="font-size:.8125rem; color:var(--muted); font-weight:600; min-width:100px;">Name</span>
-            <span style="color:var(--text);">{{ user.display_name || user.username }}</span>
-          </div>
-          <div style="display:flex; align-items:center; gap:.75rem;">
-            <span style="font-size:.8125rem; color:var(--muted); font-weight:600; min-width:100px;">Username</span>
-            <span style="color:var(--text);">{{ user.username }}</span>
-          </div>
-          <div style="display:flex; align-items:center; gap:.75rem;">
-            <span style="font-size:.8125rem; color:var(--muted); font-weight:600; min-width:100px;">Role</span>
-            <span style="color:var(--text); font-size:.8125rem;">{{ user.role || 'student' }}</span>
-          </div>
-          <div style="display:flex; align-items:center; gap:.75rem;">
-            <span style="font-size:.8125rem; color:var(--muted); font-weight:600; min-width:100px;">ID</span>
-            <span style="color:var(--text); font-size:.8125rem; font-family:monospace;">{{ user.id }}</span>
-          </div>
-        </div>
-      </div>
-    </div>
+    </section>
   </div>
 </template>
+
+<style scoped>
+.student-home { display: grid; gap: 20px; color: #11253f; overflow-wrap: anywhere; }
+h1, h2, h3, p, ul { margin: 0; }
+h1 { font-size: 1.75rem; line-height: 1.25; }
+h2 { font-size: 1.125rem; }
+h3 { font-size: .9375rem; }
+p { color: #50637a; }
+.heading, .form-controls, .actions, .archive, .document, li, .notice { display: flex; align-items: center; gap: .65rem; }
+.heading, li { justify-content: space-between; }
+.heading p, .section-card p { margin-top: .4rem; }
+.student-home svg { width: 1.1rem; height: 1.1rem; flex-shrink: 0; }
+.btn { min-height: 40px; white-space: nowrap; }
+.control { color: #305982; border: 1px solid #adbdcd; background: white; }
+.control:hover { background: #edf3f9; }
+.section-card, .materials { border-radius: 12px; }
+.section-card {
+  display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 20rem), 1fr));
+  gap: 1.25rem 2rem; align-items: center; padding: clamp(20px, 3vw, 32px); background: #11253f; color: white;
+}
+.section-card .section-icon { width: 1.55rem; height: 1.55rem; margin-bottom: .5rem; }
+.section-card h2 { color: white; font-size: 1.4rem; }
+.section-card p { color: #d8e6f4; }
+.section-card label { display: block; font-size: .875rem; font-weight: 600; margin-bottom: .4rem; }
+input { min-width: 0; min-height: 44px; background: white; color: #11253f; border: 1px solid #adbdcd; }
+input::placeholder { color: #596d80; opacity: 1; }
+.join { min-height: 44px; background: #e2edfa; color: #11253f; }
+.join:hover:enabled { background: white; }
+.join:disabled { opacity: .7; }
+.section-card .feedback { grid-column: 1 / -1; margin: 0; padding: .6rem .85rem; border-radius: 6px; }
+.section-card .failure { color: #782626; background: #ffebeb; }
+.section-card .success { color: #14513b; background: #e0f5e9; }
+.materials { min-width: 0; padding: 20px; border: 1px solid #d9e2ec; background: white; }
+.archive { color: #305982; font-weight: 600; min-height: 40px; }
+.archive:hover { text-decoration: underline; }
+.search-box { position: relative; margin: .75rem 0 1rem; }
+.search-box svg { position: absolute; left: .85rem; top: 50%; transform: translateY(-50%); color: #50637a; pointer-events: none; }
+.search-box input { width: 100%; padding-left: 2.5rem; }
+.notice { flex-wrap: wrap; padding: .8rem 1rem; border-radius: 8px; background: #f3f6fa; color: #50637a; }
+ul { list-style: none; padding: 0; }
+li { border-top: 1px solid #e2e8f0; padding: .875rem 0; }
+li:last-child { padding-bottom: 0; }
+.document { min-width: 0; }
+.document p { font-size: .8125rem; }
+.file-icon { display: grid; place-items: center; flex: none; width: 2.5rem; height: 2.75rem; background: #edf3f9; color: #305982; border-radius: 8px; }
+.student-home :focus-visible { outline: 3px solid #518cc4; outline-offset: 3px; }
+@media (max-width: 600px) {
+  .student-home { gap: 16px; }
+  .materials { padding: 16px; }
+  .heading { flex-wrap: wrap; }
+  li { flex-direction: column; align-items: flex-start; }
+  .actions { margin-top: .2rem; }
+  .btn { min-height: 44px; }
+}
+</style>
