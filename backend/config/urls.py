@@ -3,6 +3,7 @@ from django.http import Http404
 from django.urls import path, include, re_path
 from django.conf import settings
 from django.views.static import serve as _serve
+from apps.assistant.views import ask
 
 
 def protected_media_serve(request, path, **kwargs):
@@ -19,6 +20,7 @@ def protected_media_serve(request, path, **kwargs):
 
 
 urlpatterns = [
+    path('api/assistant/ask/', ask, name='assistant-ask'),
     path('admin/', admin.site.urls),
     path('api/', include('apps.documents.urls')),
     path('api/', include('apps.core.urls')),

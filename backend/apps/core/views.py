@@ -46,7 +46,8 @@ from .tasks import (
 )
 from rest_framework.exceptions import PermissionDenied
 from .permissions import (IsAdminRole, IsAdminOrReadOnly, IsAdminOrTeacherRole,
-                          OwnedQuerysetMixin, can_access_session, role_of, is_admin, is_student)
+                          OwnedQuerysetMixin, can_access_session, role_of, is_student)
+from .pdf_access import visible_pdfs
 
 logger = logging.getLogger(__name__)
 
@@ -810,30 +811,14 @@ class PdfDocumentViewSet(OwnedQuerysetMixin, mixins.ListModelMixin, mixins.Retri
     """PDFs are only created by the generate-pdf actions, never by hand.
 
     Admins see all PDFs. Teachers see PDFs from their own sessions.
-    Students see only PDFs from sessions belonging to their enrolled
-    cohort (matching year_level and section on the student's profile
-    and the session's course). Students with incomplete enrollment
-    information see none.
+    Students see only PDFs from sessions belonging to their assigned course.
     """
     queryset = PdfDocument.objects.select_related('session', 'session__course').order_by('-created_at')
     serializer_class = PdfDocumentSerializer
     owner_lookup = 'session__owner'
 
     def get_queryset(self):
-        qs = PdfDocument.objects.select_related('session', 'session__course').order_by('-created_at')
-        user = self.request.user
-        if not (user and user.is_authenticated):
-            return qs.none()
-        if is_admin(user):
-            return qs
-        profile = getattr(user, 'student_profile', None)
-        if profile:
-            # Student: only PDFs from their enrolled course.
-            if profile.course_id is None:
-                return qs.none()
-            return qs.filter(session__course=profile.course)
-        # Teacher (or other authenticated user): existing owner-based filtering
-        return qs.filter(session__owner=user)
+        return visible_pdfs(self.request.user)
 
     def get_permissions(self):
         if self.action == 'destroy':

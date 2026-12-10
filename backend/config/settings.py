@@ -11,6 +11,23 @@ DEBUG = os.environ.get('DJANGO_DEBUG', 'False') == 'True'
 
 OCR_UPLOAD_TRIGGER_ENABLED = False
 
+
+def _assistant_limit(name, default, maximum):
+    try:
+        value = int(os.environ.get(name, default))
+    except ValueError:
+        raise ImproperlyConfigured(f'{name} must be an integer.') from None
+    if not 1 <= value <= maximum:
+        raise ImproperlyConfigured(f'{name} must be between 1 and {maximum}.')
+    return value
+
+
+ASSISTANT_QUESTION_CHARS = _assistant_limit('ASSISTANT_QUESTION_CHARS', 1500, 4000)
+ASSISTANT_PDF_BYTES = _assistant_limit('ASSISTANT_PDF_BYTES', 8 * 1024**2, 12 * 1024**2)
+ASSISTANT_OUTPUT_TOKENS = _assistant_limit('ASSISTANT_OUTPUT_TOKENS', 1024, 4096)
+ASSISTANT_TIMEOUT_MS = _assistant_limit('ASSISTANT_TIMEOUT_MS', 30000, 60000)
+ASSISTANT_REQUESTS_PER_MINUTE = _assistant_limit('ASSISTANT_REQUESTS_PER_MINUTE', 5, 30)
+
 _secret_key = os.environ.get('DJANGO_SECRET_KEY', '')
 if _secret_key is None or not _secret_key.strip():
     raise ImproperlyConfigured(
