@@ -43,6 +43,10 @@ function toggleCollapse() {
   } catch {}
 }
 
+function focusSection() {
+  document.getElementById('my-section')?.focus()
+}
+
 function closeMobile() {
   mobileOpen.value = false
 }
@@ -58,7 +62,7 @@ const menuItems = computed(() => getSidebarMenu(role.value))
 
 const roleLabel = computed(() => {
   if (role.value === 'admin') return 'Administrator'
-  if (role.value === 'teacher') return 'Teacher'
+  if (role.value === 'teacher') return 'Professor'
   if (role.value === 'student') return 'Student'
   return ''
 })
@@ -74,6 +78,7 @@ const userInitial = computed(() => {
 
 function isActive(item) {
   if (!item.to) return false
+  if (item.to.includes('#') || (route.path === '/student' && route.hash)) return route.fullPath === item.to
   if (route.path === item.to) return true
   if (item.to === '/sessions' && route.path.startsWith('/sessions/')) return true
   return false
@@ -154,7 +159,7 @@ function onLogout() {
           class="sb-item"
           :class="{ 'sb-item--active': isActive(item) }"
           :title="collapsed ? item.label : undefined"
-          @click="closeMobile"
+          @click="closeMobile(); if (item.to === route.fullPath && route.hash === '#my-section') focusSection()"
         >
           <component :is="item.icon" :size="18" class="sb-item-icon" aria-hidden="true" />
           <span v-show="!collapsed" class="sb-item-label">{{ item.label }}</span>

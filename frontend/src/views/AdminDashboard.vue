@@ -17,7 +17,7 @@ const error = ref('')
 const pendingTeachersCount = ref(0)
 const totalTeachersCount = ref(0)
 
-// Pending teachers list for approvals card
+// Pending professors list for approvals card
 const pendingTeachers = ref([])
 const pendingLoading = ref(false)
 const pendingError = ref(null)
@@ -28,17 +28,13 @@ const sessions = ref([])
 const statusCounts = ref({ draft: 0, capturing: 0, processing: 0, finalized: 0 })
 const statusLabels = { draft: 'Draft', capturing: 'Capturing', processing: 'Processing', finalized: 'Finalized' }
 
-// System status
-const geminiStatus = ref('—')
-const deviceStatus = ref('—')
-const deviceLoading = ref(false)
-
 function formatDate(s) {
   if (!s) return '—'
   try { return new Date(s).toLocaleDateString(undefined, { year: 'numeric', month: 'short', day: 'numeric' }) } catch { return s }
 }
 
 async function fetchStats() {
+  error.value = ''
   try {
     const [ptRes, ttRes, sRes] = await Promise.all([
       api.teacherApprovals(),
@@ -49,29 +45,13 @@ async function fetchStats() {
     const tt = Array.isArray(ttRes) ? ttRes : (ttRes.results || [])
     const ss = Array.isArray(sRes) ? sRes : (sRes.results || [])
     pendingTeachers.value = pt
-    pendingTeachersCount.value = pt.length
-    totalTeachersCount.value = tt.length
+    pendingTeachersCount.value = ptRes.count ?? pt.length
+    totalTeachersCount.value = ttRes.count ?? tt.length
     sessions.value = ss
     statusCounts.value = { draft: 0, capturing: 0, processing: 0, finalized: 0 }
     sessions.value.forEach(s => { if (statusCounts.value[s.status] !== undefined) statusCounts.value[s.status]++ })
   } catch {
-    pendingTeachers.value = []
-    pendingTeachersCount.value = 0
-    totalTeachersCount.value = 0
-    sessions.value = []
-    statusCounts.value = { draft: 0, capturing: 0, processing: 0, finalized: 0 }
-  }
-}
-
-async function fetchDeviceStatus() {
-  deviceLoading.value = true
-  try {
-    const data = await api.cameraStatus()
-    deviceStatus.value = data.connected ? 'connected' : 'disconnected'
-  } catch {
-    deviceStatus.value = '—'
-  } finally {
-    deviceLoading.value = false
+    error.value = 'Dashboard data is unavailable. Please retry.'
   }
 }
 
@@ -80,15 +60,15 @@ const pendingRejections = new Set()
 
 async function approveTeacher(id) {
   if (pendingApprovals.has(id)) return
-  if (!window.confirm('Approve this teacher registration? The teacher will gain access to teacher features after approval.')) return
+  if (!window.confirm('Approve this professor registration? The professor will gain access to professor features after approval.')) return
   pendingApprovals.add(id)
   try {
     await api.approveTeacher(id)
-    pendingSuccess.value = 'Teacher approved successfully.'
+    pendingSuccess.value = 'Professor approved successfully.'
     pendingError.value = null
     await fetchStats()
   } catch (err) {
-    pendingError.value = err && err.message ? err.message : 'Failed to approve teacher.'
+    pendingError.value = err && err.message ? err.message : 'Failed to approve professor.'
   } finally {
     pendingApprovals.delete(id)
   }
@@ -96,15 +76,15 @@ async function approveTeacher(id) {
 
 async function rejectTeacher(id) {
   if (pendingRejections.has(id)) return
-  if (!window.confirm('Reject this teacher registration? The teacher will not gain access to teacher features.')) return
+  if (!window.confirm('Reject this professor registration? The professor will not gain access to professor features.')) return
   pendingRejections.add(id)
   try {
     await api.rejectTeacher(id)
-    pendingSuccess.value = 'Teacher rejected successfully.'
+    pendingSuccess.value = 'Professor rejected successfully.'
     pendingError.value = null
     await fetchStats()
   } catch (err) {
-    pendingError.value = err && err.message ? err.message : 'Failed to reject teacher.'
+    pendingError.value = err && err.message ? err.message : 'Failed to reject professor.'
   } finally {
     pendingRejections.delete(id)
   }
@@ -114,7 +94,7 @@ async function refresh() {
   refreshing.value = true
   error.value = ''
   try {
-    await Promise.all([fetchStats(), fetchDeviceStatus()])
+    await fetchStats()
   } catch {
     error.value = 'Failed to load dashboard data. Is the API running?'
   } finally {
@@ -147,48 +127,34 @@ onMounted(refresh)
         </div>
       </div>
 
-      <div v-if="error" class="ad-error">{{ error }}</div>
+      <div v-if="error" class="ad-error">{{ error }} <button type="button" @click="refresh">Retry</button></div>
 
       <!-- Stat cards -->
-      <div class="ad-stats">
+      <div v-if="!loading && !error" class="ad-stats">
         <div class="ad-stat-card">
           <div class="ad-stat-row">
-            <div class="ad-stat-label">Pending teachers</div>
+            <div class="ad-stat-label">Pending professors</div>
             <div class="ad-stat-value">{{ pendingTeachersCount }}</div>
             <div class="ad-stat-icon"><Users /></div>
           </div>
         </div>
         <div class="ad-stat-card">
           <div class="ad-stat-row">
-            <div class="ad-stat-label">Total teachers</div>
+            <div class="ad-stat-label">Total professors</div>
             <div class="ad-stat-value">{{ totalTeachersCount }}</div>
             <div class="ad-stat-icon"><User /></div>
           </div>
         </div>
-        <div class="ad-stat-card">
-          <div class="ad-stat-row">
-            <div class="ad-stat-label">Total students</div>
-            <div class="ad-stat-value">—</div>
-            <div class="ad-stat-icon muted"><Users /></div>
-          </div>
-        </div>
-        <div class="ad-stat-card">
-          <div class="ad-stat-row">
-            <div class="ad-stat-label">Captures today</div>
-            <div class="ad-stat-value">—</div>
-            <div class="ad-stat-icon muted"><Calendar /></div>
-          </div>
-        </div>
       </div>
 
-      <!-- Two cards side by side -->
-      <div class="ad-grid">
-        <!-- Pending teacher approvals (left, wider) -->
+      <!-- Approvals -->
+      <div v-if="!loading && !error">
+        <!-- Pending professor approvals (left, wider) -->
         <div class="ad-card">
           <div class="ad-card-header">
             <div>
-              <h2 class="ad-card-title">Pending teacher approvals</h2>
-              <p class="ad-card-sub">Review and approve or reject teacher registrations.</p>
+              <h2 class="ad-card-title">Pending professor approvals</h2>
+              <p class="ad-card-sub">Review and approve or reject professor registrations.</p>
             </div>
             <router-link to="/admin/teacher-approvals" class="ad-view-all">
               View all <span class="ad-arrow">›</span>
@@ -202,7 +168,7 @@ onMounted(refresh)
 
           <div v-else-if="pendingTeachers.length === 0" class="ad-empty">
             <Users class="ad-empty-icon" />
-            <p class="ad-empty-text">No pending teachers.</p>
+            <p class="ad-empty-text">No pending professors.</p>
           </div>
 
           <div v-else class="ad-teacher-list">
@@ -235,45 +201,14 @@ onMounted(refresh)
           <div v-if="pendingSuccess" class="ad-success-inline">{{ pendingSuccess }}</div>
         </div>
 
-        <!-- System status (right) -->
-        <div class="ad-card">
-          <h2 class="ad-card-title">System status</h2>
-          <div class="ad-status-list">
-            <div class="ad-status-row">
-              <div class="ad-status-info">
-                <div class="ad-status-icon muted"><Shield /></div>
-                <div>
-                  <p class="ad-status-label">Gemini key</p>
-                  <p class="ad-status-desc">AI assistant provider</p>
-                </div>
-              </div>
-              <span class="ad-status-value ad-status-unknown">—</span>
-            </div>
-            <div class="ad-status-row">
-              <div class="ad-status-info">
-                <div class="ad-status-icon muted"><Server /></div>
-                <div>
-                  <p class="ad-status-label">Device status</p>
-                  <p class="ad-status-desc">ESP32-CAM / camera</p>
-                </div>
-              </div>
-              <span
-                class="ad-status-value"
-                :class="deviceStatus === 'connected' ? 'ad-status-connected' : deviceStatus === 'disconnected' ? 'ad-status-disconnected' : 'ad-status-unknown'"
-              >
-                {{ deviceLoading ? '…' : deviceStatus }}
-              </span>
-            </div>
-          </div>
-        </div>
       </div>
 
-      <!-- All Sessions table -->
-      <div class="ad-card">
+      <!-- Sessions -->
+      <div v-if="!loading && !error" class="ad-card">
         <div class="ad-card-header">
           <div>
             <h2 class="ad-card-title">All Lesson Sessions</h2>
-            <p class="ad-card-sub">Every session in the system</p>
+            <p class="ad-card-sub">Recent lesson sessions</p>
           </div>
         </div>
 

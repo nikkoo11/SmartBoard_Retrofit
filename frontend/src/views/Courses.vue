@@ -3,6 +3,9 @@ import { ref, onMounted } from 'vue'
 import { Search, Plus, Edit2, Trash2 } from 'lucide-vue-next'
 import { api } from '../services/api.js'
 
+import { useAuth } from '../composables/useAuth.js'
+
+const { isAdmin } = useAuth()
 const days         = ['Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat', 'Sun']
 const selectedDays = ref([])
 const startTime    = ref('')
@@ -98,10 +101,10 @@ onMounted(fetchCourses)
   <div>
     <div class="page-header flex items-center justify-between">
       <div>
-        <h1>Courses</h1>
-        <p>Manage your courses and schedules.</p>
+        <h1>Course Catalog</h1>
+        <p>Browse courses, sections, and schedules.</p>
       </div>
-      <button class="btn btn-primary" @click="openAdd">
+      <button v-if="isAdmin" class="btn btn-primary" @click="openAdd">
         <Plus style="width:15px;height:15px;" /> Add Course
       </button>
     </div>
@@ -118,15 +121,15 @@ onMounted(fetchCourses)
       <span class="spinner"></span> Loading courses…
     </div>
 
-    <div v-else-if="courses.length === 0" class="card">
+    <div v-else-if="!error && courses.length === 0" class="card">
       <div class="empty-state">
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5"><path d="M4 19.5A2.5 2.5 0 0 1 6.5 17H20"/><path d="M6.5 2H20v20H6.5A2.5 2.5 0 0 1 4 19.5v-15A2.5 2.5 0 0 1 6.5 2z"/></svg>
-        <span>No courses yet. Add your first course to get started.</span>
-        <button class="btn btn-primary btn-sm" @click="openAdd"><Plus style="width:14px;height:14px;"/>Add Course</button>
+        <span>No courses found.</span>
+        <button v-if="isAdmin" class="btn btn-primary btn-sm" @click="openAdd"><Plus style="width:14px;height:14px;"/>Add Course</button>
       </div>
     </div>
 
-    <div v-else class="card" style="padding:0; overflow:hidden;">
+    <div v-else-if="!error" class="card" style="padding:0; overflow:hidden;">
       <div style="overflow-x:auto;">
         <table>
           <thead>
@@ -135,7 +138,7 @@ onMounted(fetchCourses)
               <th>Name</th>
               <th>Section</th>
               <th>Schedule</th>
-              <th style="text-align:right;">Actions</th>
+              <th v-if="isAdmin" style="text-align:right;">Actions</th>
             </tr>
           </thead>
           <tbody>
@@ -147,7 +150,7 @@ onMounted(fetchCourses)
               </td>
               <td style="color:var(--muted);">{{ c.section || '—' }}</td>
               <td style="color:var(--muted);">{{ c.schedule || '—' }}</td>
-              <td style="text-align:right;">
+              <td v-if="isAdmin" style="text-align:right;">
                 <div style="display:inline-flex; align-items:center; gap:.25rem;">
                   <button class="btn btn-ghost" @click="openEdit(c)" title="Edit"><Edit2 style="width:15px;height:15px;" /></button>
                   <button class="btn btn-ghost" @click="deleteCourse(c)" title="Delete" style="color:var(--danger);"><Trash2 style="width:15px;height:15px;" /></button>
@@ -160,7 +163,7 @@ onMounted(fetchCourses)
     </div>
 
     <!-- Modal -->
-    <div v-if="showModal" class="overlay" @click.self="closeModal">
+    <div v-if="isAdmin && showModal" class="overlay" @click.self="closeModal">
       <div class="modal">
         <div class="modal-header">
           <h2>{{ modalMode === 'add' ? 'Add Course' : 'Edit Course' }}</h2>

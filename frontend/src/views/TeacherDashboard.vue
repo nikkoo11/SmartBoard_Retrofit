@@ -1,5 +1,5 @@
 <script setup>
-import { ref, onMounted, computed } from 'vue'
+import { ref, onMounted } from 'vue'
 import { Play, BookOpen, FileText, Download, RefreshCw, Calendar, Image } from 'lucide-vue-next'
 import { api } from '../services/api.js'
 import { useAuth } from '../composables/useAuth.js'
@@ -24,28 +24,15 @@ function formatDate(s) {
 
 const statusLabels = { draft: 'Draft', capturing: 'Capturing', processing: 'Processing', finalized: 'Finalized' }
 
-const stats = computed(() => {
-  const totalSessions = sessions.value.length
-  const totalCaptures = sessions.value.reduce((sum, s) => sum + (s.capture_count || 0), 0)
-  const totalPdfs = sessions.value.reduce((sum, s) => sum + (s.pdf_count || 0), 0)
-  return { totalSessions, totalCaptures, totalPdfs }
-})
 
 async function fetchData() {
   loading.value = true
   error.value = ''
   try {
-    await Promise.all([
-      (async () => {
-        try { const d = await api.sessions(); sessions.value = Array.isArray(d) ? d : (d.results || []) } catch { sessions.value = [] }
-      })(),
-      (async () => {
-        try { const d = await api.courses(); courses.value = Array.isArray(d) ? d : (d.results || []) } catch { courses.value = [] }
-      })(),
-      (async () => {
-        try { const d = await api.pdfs(); pdfs.value = Array.isArray(d) ? d : (d.results || []) } catch { pdfs.value = [] }
-      })(),
-    ])
+    const [sessionData, courseData, pdfData] = await Promise.all([api.sessions(), api.courses(), api.pdfs()])
+    sessions.value = Array.isArray(sessionData) ? sessionData : sessionData.results
+    courses.value = Array.isArray(courseData) ? courseData : courseData.results
+    pdfs.value = Array.isArray(pdfData) ? pdfData : pdfData.results
     statusCounts.value = { draft: 0, capturing: 0, processing: 0, finalized: 0 }
     sessions.value.forEach(s => { if (statusCounts.value[s.status] !== undefined) statusCounts.value[s.status]++ })
   } catch {
@@ -82,7 +69,7 @@ onMounted(fetchData)
     <!-- Page header -->
     <div class="page-header flex items-center justify-between">
       <div>
-        <h1>Teacher Dashboard</h1>
+        <h1>Professor Dashboard</h1>
         <p>Manage your sessions, captures, and lesson materials.</p>
       </div>
       <div v-if="loading || refreshing" class="flex items-center gap-2 text-sm" style="color:var(--muted)">
@@ -101,40 +88,7 @@ onMounted(fetchData)
         </div>
         <div style="min-width:0;">
           <div style="font-size:.875rem; font-weight:600; color:var(--text);">{{ user.display_name || user.username }}</div>
-          <div style="font-size:.8125rem; color:var(--muted);">Teacher &bull; {{ user.role || 'teacher' }}</div>
-        </div>
-      </div>
-    </div>
-
-    <!-- Overview stats -->
-    <div class="grid grid-cols-2 md:grid-cols-4 gap-4 mb-6">
-      <div class="card stat-card" style="margin-bottom:0;">
-        <div style="display:flex; align-items:flex-start; justify-content:space-between; gap:.5rem;">
-          <div>
-            <div style="font-size:.75rem; font-weight:600; letter-spacing:.06em; text-transform:uppercase; color:var(--muted); margin-bottom:.35rem;">My Sessions</div>
-            <div style="font-size:2rem; font-weight:700; line-height:1; color:var(--text);">{{ stats.totalSessions }}</div>
-          </div>
-          <Calendar style="width:18px; height:18px; color:var(--accent);" />
-        </div>
-      </div>
-      <div class="card stat-card" style="margin-bottom:0;">
-        <div style="display:flex; align-items:flex-start; justify-content:space-between; gap:.5rem;">
-          <div>
-            <div style="font-size:.75rem; font-weight:600; letter-spacing:.06em; text-transform:uppercase; color:var(--muted); margin-bottom:.35rem;">Captures</div>
-            <div style="font-size:2rem; font-weight:700; line-height:1; color:var(--text);">{{ stats.totalCaptures }}</div>
-          </div>
-          <Image style="width:18px; height:18px; color:var(--accent);" />
-        </div>
-      </div>
-      <div class="card stat-card" style="margin-bottom:0;">
-        <div style="display:flex; align-items:flex-start; justify-content:space-between; gap:.5rem;">
-          <div>
-            <div style="font-size:.75rem; font-weight:600; letter-spacing:.06em; text-transform:uppercase; color:var(--muted); margin-bottom:.35rem;">PDFs</div>
-            <div style="font-size:2rem; font-weight:700; line-height:1; color:var(--text);">{{ stats.totalPdfs }}</div>
-          </div>
-          <div style="width:36px; height:36px; border-radius:.5rem; background:color-mix(in srgb,var(--success) 15%,transparent); display:flex; align-items:center; justify-content:center; flex-shrink:0;">
-            <FileText style="width:18px; height:18px; color:var(--success);" />
-          </div>
+          <div style="font-size:.8125rem; color:var(--muted);">Professor</div>
         </div>
       </div>
     </div>
@@ -160,8 +114,8 @@ onMounted(fetchData)
     </div>
 
     <!-- Session status breakdown -->
-    <div class="card mb-6" style="padding:1rem 1.25rem;">
-      <div class="section-title mb-3">Session Status</div>
+    <div v-if="!loading && !error" class="card mb-6" style="padding:1rem 1.25rem;">
+      <div class="section-title mb-3">Status of listed sessions</div>
       <div class="grid grid-cols-2 sm:grid-cols-4 gap-3">
         <div style="text-align:center;">
           <div style="font-size:1.375rem; font-weight:700; color:var(--muted);">{{ statusCounts.draft }}</div>
@@ -183,7 +137,7 @@ onMounted(fetchData)
     </div>
 
     <!-- My Sessions -->
-    <div class="card mb-6" style="padding:0; overflow:hidden;">
+    <div v-if="!loading && !error" class="card mb-6" style="padding:0; overflow:hidden;">
       <div style="display:flex; align-items:center; justify-content:space-between; padding:1rem 1.25rem; border-bottom:1px solid var(--border);">
         <h2 style="font-size:.9375rem; font-weight:600; color:var(--text); margin:0;">My Sessions</h2>
         <router-link to="/sessions" style="font-size:.8125rem; color:var(--accent);">View all →</router-link>
@@ -209,7 +163,7 @@ onMounted(fetchData)
     </div>
 
     <!-- Recent PDFs -->
-    <div class="card mb-6" style="padding:0; overflow:hidden;">
+    <div v-if="!loading && !error" class="card mb-6" style="padding:0; overflow:hidden;">
       <div style="display:flex; align-items:center; justify-content:space-between; padding:1rem 1.25rem; border-bottom:1px solid var(--border);">
         <h2 style="font-size:.9375rem; font-weight:600; color:var(--text); margin:0;">Recent PDFs</h2>
         <router-link to="/archive" style="font-size:.8125rem; color:var(--accent);">View all →</router-link>
@@ -241,7 +195,7 @@ onMounted(fetchData)
     <!-- Teacher profile -->
     <div v-if="user" class="card" style="padding:0; overflow:hidden;">
       <div style="padding:1rem 1.25rem; border-bottom:1px solid var(--border);">
-        <h2 style="font-size:.9375rem; font-weight:600; color:var(--text); margin:0;">Teacher Profile</h2>
+        <h2 style="font-size:.9375rem; font-weight:600; color:var(--text); margin:0;">Professor Profile</h2>
       </div>
       <div style="padding:1rem 1.25rem;">
         <div style="display:flex; flex-direction:column; gap:.5rem;">
@@ -255,7 +209,7 @@ onMounted(fetchData)
           </div>
           <div style="display:flex; align-items:center; gap:.75rem;">
             <span style="font-size:.8125rem; color:var(--muted); font-weight:600; min-width:100px;">Role</span>
-            <span style="color:var(--text); font-size:.8125rem;">{{ user.role || 'teacher' }}</span>
+            <span style="color:var(--text); font-size:.8125rem;">Professor</span>
           </div>
           <div style="display:flex; align-items:center; gap:.75rem;">
             <span style="font-size:.8125rem; color:var(--muted); font-weight:600; min-width:100px;">ID</span>
