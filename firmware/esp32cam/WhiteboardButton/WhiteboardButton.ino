@@ -1,12 +1,8 @@
 // SmartBoard Retrofit - ESP32-S3 + ILI9341 TFT
 // Persistent dashboard status display with button capture.
 //
-// Button State Machine:
-//   READY/CAPTURE_SENT/NO_BROWSER -> Short press: capture, Long press: end session
-//   FAILED                         -> Long press: retry processing
-//   NO_SESSION                     -> Short press: re-check session
-//   PROCESSING/ENDING/DONE/NO_WIFI/SERVER_*/AUTH_FAILED -> Buttons locked
-//
+// Button availability follows the armed lesson reported by Django.
+
 // ESP32 responsibilities:
 //   Physical button input, Wi-Fi communication with Django,
 //   capture/end-session commands, TFT status display.
@@ -21,6 +17,7 @@
 #include <WiFi.h>
 #include <WiFiClient.h>
 #include <HTTPClient.h>
+#include <cJSON.h>  // bundled ESP32 core JSON parser
 #include <SPI.h>
 #include <Adafruit_GFX.h>
 #include <Adafruit_ILI9341.h>
@@ -78,6 +75,7 @@ enum ScreenState {
   SCREEN_CAPTURE_SENT,
   SCREEN_ENDING,
   SCREEN_PROCESSING,
+  SCREEN_REVIEW,
   SCREEN_DONE,
   SCREEN_FAILED,
   SCREEN_RETRYING,
@@ -128,15 +126,11 @@ unsigned long lastProcessingPoll = 0;
 const unsigned long PROCESSING_POLL_INTERVAL_MS = 2000;
 
 int   captureCount = 0;
-int   pendingCommandAgeSeconds = -1;
-bool  captureCommandPending = false;
-bool  captureCommandUnresolved = false;
-bool  captureCommandUnresolvedKnown = false;
-bool  captureCommandUnresolvedPending = false;
-
-String lastStageDetail = "";
-String lastErrorSummary = "";
-int    lastProgress = 0;
+bool captureCommandPending = false;
+int armedLesson = 0, endedLesson = 0, pressedLesson = 0;
+ScreenState endedScreen = SCREEN_PROCESSING;
+unsigned long completedSince = 0;
+String lastStageDetail, lastErrorSummary;
 
 // Button state tracking
 bool stableButtonState = HIGH;
@@ -144,7 +138,7 @@ bool lastRawButtonState = HIGH;
 unsigned long lastDebounceTime = 0;
 unsigned long pressStartTime = 0;
 bool longPressHandled = false;
-bool processingLock = false;
+bool deviceStatusValid = false;
 
 // =====================================================
 // 6b. WI-FI CONNECTION STATE MACHINE (non-blocking, event-driven)
@@ -442,7 +436,7 @@ static void syncDashboardFromState() {
       dashDeviceState    = "Idle";
       dashSessionStatus  = "None";
       dashMainMessage    = "NO SESSION";
-      dashMainSubMessage = "Short press to re-check session";
+      dashMainSubMessage = "Waiting for teacher to arm a lesson";
       break;
 
     case SCREEN_NO_BROWSER:
@@ -463,7 +457,7 @@ static void syncDashboardFromState() {
       dashDeviceState    = "Ending";
       dashSessionStatus  = "Closing";
       dashMainMessage    = "ENDING...";
-      dashMainSubMessage = "Closing session and starting job";
+      dashMainSubMessage = "Sending end-session request";
       break;
 
     case SCREEN_PROCESSING:
@@ -472,7 +466,7 @@ static void syncDashboardFromState() {
       dashMainMessage    = "PROCESSING";
       dashMainSubMessage = (lastStageDetail.length() > 0)
                              ? lastStageDetail
-                             : "Running OCR and PDF generation...";
+                             : "Checking ended lesson status...";
       break;
 
     case SCREEN_RETRYING:
@@ -480,6 +474,13 @@ static void syncDashboardFromState() {
       dashSessionStatus  = "Queue";
       dashMainMessage    = "RETRYING";
       dashMainSubMessage = "Re-queuing failed processing...";
+      break;
+
+    case SCREEN_REVIEW:
+      dashDeviceState = "Review";
+      dashSessionStatus = "Ended";
+      dashMainMessage = "AWAITING REVIEW";
+      dashMainSubMessage = "Teacher review / final PDF pending";
       break;
 
     case SCREEN_DONE:
@@ -495,7 +496,7 @@ static void syncDashboardFromState() {
       dashMainMessage    = "FAILED";
       dashMainSubMessage = (lastErrorSummary.length() > 0)
                              ? lastErrorSummary
-                             : "Long press to retry processing";
+                             : "Check website for details";
       break;
 
     case SCREEN_READY:
@@ -706,141 +707,94 @@ static String buildApiUrl(const char* endpoint) {
          String(API_BASE_PATH) + String(endpoint);
 }
 
-// Returns: 0 = ok/reachable, 1 = timeout/refused, 2 = auth failed, 3 = server error
-static int pollDeviceStatus(int& outCaptureCount, int& outPendingAgeSeconds) {
-  if (!wifiConnected) return 1;
-
-  HTTPClient http;
-  String url = buildApiUrl("/device/status/");
-  if (!http.begin(url)) return 1;
-  http.addHeader("Authorization", String("Token ") + DEVICE_TOKEN);
-  http.setConnectTimeout(2000);
-  http.setTimeout(2500);
-
-  int statusCode = http.GET();
-  String response = (statusCode > 0) ? http.getString() : "";
-  http.end();
-
-  if (statusCode <= 0) {
-    return 1;
-  }
-
-  serverReachable = true;
-  serverFailureCount = 0;
-
-  if (statusCode == 401) {
-    serverAuthFailed = true;
-    return 2;
-  }
-  if (statusCode >= 500) {
-    serverReachable = false;
-    return 3;
-  }
-
-  outCaptureCount = 0;
-  outPendingAgeSeconds = -1;
-
-  captureCommandUnresolved = false;
-  captureCommandUnresolvedKnown = false;
-  captureCommandUnresolvedPending = false;
-
-  int ccIdx = response.indexOf("\"capture_count\":");
-  if (ccIdx >= 0) {
-    int numStart = ccIdx + 16;
-    String numStr = "";
-    while (numStart < (int)response.length()) {
-      char c = response[numStart];
-      if (c < '0' || c > '9') break;
-      numStr += c;
-      numStart++;
-    }
-    outCaptureCount = numStr.toInt();
-  }
-
-  int paIdx = response.indexOf("\"pending_command_age_seconds\":");
-  if (paIdx >= 0) {
-    int numStart = paIdx + 30;
-    if (numStart < (int)response.length() && response[numStart] == 'n') {
-      outPendingAgeSeconds = -1;
-    } else {
-      String numStr = "";
-      while (numStart < (int)response.length()) {
-        char c = response[numStart];
-        if (c < '0' || c > '9') break;
-        numStr += c;
-        numStart++;
-      }
-      outPendingAgeSeconds = numStr.toInt();
-    }
-  }
-
-  int ucIdx = response.indexOf("\"unresolved_command\":");
-  if (ucIdx >= 0) {
-    captureCommandUnresolvedKnown = true;
-    int v = ucIdx + 21;
-    while (v < (int)response.length() && response[v] == ' ') v++;
-    captureCommandUnresolved = (v < (int)response.length() && response[v] == 't');
-  }
-
-  int usIdx = response.indexOf("\"unresolved_command_status\":");
-  if (usIdx >= 0) {
-    int v = usIdx + 28;
-    while (v < (int)response.length() && response[v] == ' ') v++;
-    captureCommandUnresolvedPending =
-        (v < (int)response.length() && response[v] == '"' &&
-         response.indexOf("\"pending\"", v) >= 0 &&
-         response.indexOf("\"pending\"", v) < v + 12);
-  }
-
-  return 0;
+static const cJSON* field(const cJSON* body, const char* key) {
+  return cJSON_GetObjectItemCaseSensitive(body, key);
 }
 
-static void pollProcessingStatus(String& outStageDetail, String& outErrorSummary, int& outProgress) {
-  if (!wifiConnected) return;
+static String textField(const cJSON* body, const char* key) {
+  const cJSON* value = field(body, key);
+  return cJSON_IsString(value) ? String(value->valuestring) : String();
+}
 
+static int lessonId(const cJSON* body) {
+  const cJSON* id = field(body, "session_id");
+  return cJSON_IsNumber(id) && id->valueint > 0 && id->valuedouble == id->valueint ? id->valueint : 0;
+}
+
+static int readStatus(const String& url, cJSON*& body) {
   HTTPClient http;
-  String url = buildApiUrl("/device/processing-status/");
-  if (!http.begin(url)) return;
+  if (!http.begin(url)) return -1;
   http.addHeader("Authorization", String("Token ") + DEVICE_TOKEN);
   http.setConnectTimeout(2000);
   http.setTimeout(2500);
-
-  int statusCode = http.GET();
-  String response = (statusCode > 0) ? http.getString() : "";
+  int status = http.GET();
+  if (status == 200) body = cJSON_Parse(http.getString().c_str());
   http.end();
+  return status;
+}
 
-  if (statusCode <= 0) return;
-
-  int sdIdx = response.indexOf("\"stage_detail\":");
-  if (sdIdx >= 0) {
-    int q1 = response.indexOf('"', sdIdx + 15);
-    if (q1 >= 0) {
-      int q2 = response.indexOf('"', q1 + 1);
-      if (q2 > q1) outStageDetail = response.substring(q1 + 1, q2);
-    }
+static bool applyDeviceStatus(const cJSON* body) {
+  const cJSON* armed = field(body, "armed");
+  if (!cJSON_IsBool(armed)) return false;
+  if (cJSON_IsTrue(armed) && textField(body, "session_status") == "capturing") {
+    int id = lessonId(body);
+    const cJSON* pending = field(body, "unresolved_command");
+    if (!id || !cJSON_IsBool(pending)) return false;
+    if (id != armedLesson) pressedLesson = 0;
+    armedLesson = id;
+    endedLesson = 0;
+    captureCommandPending = cJSON_IsTrue(pending);
+    const cJSON* count = field(body, "capture_count");
+    captureCount = cJSON_IsNumber(count) ? count->valueint : 0;
+    currentScreen = captureCommandPending ? SCREEN_CAPTURE_SENT : SCREEN_READY;
+  } else {
+    armedLesson = pressedLesson = 0;
+    captureCommandPending = false;
+    currentScreen = endedLesson ? endedScreen : SCREEN_NO_SESSION;
   }
+  return true;
+}
 
-  int esIdx = response.indexOf("\"error_summary\":");
-  if (esIdx >= 0) {
-    int q1 = response.indexOf('"', esIdx + 16);
-    if (q1 >= 0) {
-      int q2 = response.indexOf('"', q1 + 1);
-      if (q2 > q1) outErrorSummary = response.substring(q1 + 1, q2);
-    }
+static void pollDeviceStatus() {
+  cJSON* body = nullptr;
+  int status = readStatus(buildApiUrl("/device/status/"), body);
+  deviceStatusValid = status == 200 && applyDeviceStatus(body);
+  cJSON_Delete(body);
+  serverReachable = status > 0;
+  serverAuthFailed = status == 401 || status == 403;
+  if (deviceStatusValid) {
+    serverFailureCount = 0;
+    return;
   }
+  pressedLesson = 0;
+  currentScreen = serverAuthFailed ? SCREEN_AUTH_FAILED :
+      (serverReachable ? SCREEN_SERVER_ERROR : SCREEN_SERVER_OFFLINE);
+  if (!serverReachable && ++serverFailureCount >= 3) switchDjangoHost();
+}
 
-  int prIdx = response.indexOf("\"progress\":");
-  if (prIdx >= 0) {
-    int numStart = prIdx + 11;
-    String numStr = "";
-    while (numStart < (int)response.length()) {
-      char c = response[numStart];
-      if (c < '0' || c > '9') break;
-      numStr += c;
-      numStart++;
+static void pollProcessingStatus() {
+  int requested = endedLesson;
+  cJSON* body = nullptr;
+  int status = readStatus(buildApiUrl("/device/processing-status/") +
+                          "?session_id=" + String(requested), body);
+  if (status == 200 && !armedLesson && requested == endedLesson && lessonId(body) == requested) {
+    String session = textField(body, "session_status");
+    String processing = textField(body, "processing_status");
+    if (session == "finalized" && processing == "completed" && cJSON_IsTrue(field(body, "pdf_generated"))) {
+      endedScreen = SCREEN_DONE;
+      completedSince = millis();
+    } else if (session == "processing" && processing == "awaiting_review") {
+      endedScreen = SCREEN_REVIEW;
+    } else if (processing == "failed") {
+      endedScreen = SCREEN_FAILED;
+      lastErrorSummary = textField(body, "error_summary");
+    } else {
+      endedScreen = SCREEN_PROCESSING;
+      lastStageDetail = textField(body, "stage_detail");
     }
-    outProgress = numStr.toInt();
+    currentScreen = endedScreen;
   }
+  cJSON_Delete(body);
 }
 
 static void sendCaptureRequest() {
@@ -886,47 +840,32 @@ static void sendEndSession() {
   http.addHeader("Authorization", String("Token ") + DEVICE_TOKEN);
 
   Serial.printf("POST %s\n", url.c_str());
+  // The attempted ID lets us reconcile a lost response without replaying POST.
+  endedLesson = armedLesson;
+  armedLesson = pressedLesson = 0;
+  deviceStatusValid = false;
+  endedScreen = SCREEN_PROCESSING;
+  lastStageDetail = "";
+  lastErrorSummary = "";
+  currentScreen = SCREEN_ENDING;
+  syncDashboardFromState();
+  updateDashboard();
+  http.setConnectTimeout(2000);
+  http.setTimeout(2500);
   int statusCode = http.POST(String(""));
   Serial.printf("End-session HTTP status: %d\n", statusCode);
-
   if (statusCode == 200) {
-    Serial.println("SUCCESS: Capture session ended.");
-    currentScreen = SCREEN_ENDING;
-    processingLock = true;
-  } else if (statusCode == 401) {
-    currentScreen = SCREEN_AUTH_FAILED;
-  } else if (statusCode == 409) {
-    currentScreen = SCREEN_NO_SESSION;
-  } else if (statusCode >= 500) {
-    currentScreen = SCREEN_SERVER_ERROR;
-  } else {
-    currentScreen = SCREEN_FAILED;
+    cJSON* body = cJSON_Parse(http.getString().c_str());
+    int accepted = lessonId(body);
+    if (cJSON_IsTrue(field(body, "ended")) && accepted > 0) {
+      endedLesson = accepted;  // Backend resolves the armed lesson at POST time.
+      if (textField(body, "processing_status") == "awaiting_review") endedScreen = SCREEN_REVIEW;
+    }
+    cJSON_Delete(body);
   }
   http.end();
-}
-
-static void sendRetryProcessing() {
-  if (!wifiConnected || !serverReachable) return;
-
-  HTTPClient http;
-  String url = buildApiUrl("/device/retry-processing/");
-  if (!http.begin(url)) return;
-  http.addHeader("Authorization", String("Token ") + DEVICE_TOKEN);
-
-  Serial.printf("POST %s\n", url.c_str());
-  int statusCode = http.POST(String(""));
-  Serial.printf("Retry processing HTTP status: %d\n", statusCode);
-
-  if (statusCode == 200 || statusCode == 202) {
-    currentScreen = SCREEN_RETRYING;
-  } else if (statusCode == 401) {
-    currentScreen = SCREEN_AUTH_FAILED;
-  } else if (statusCode >= 500) {
-    currentScreen = SCREEN_SERVER_ERROR;
-  } else {
-    currentScreen = SCREEN_FAILED;
-  }
-  http.end();
+  currentScreen = endedScreen;
+  lastStatusPoll = millis() - STATUS_POLL_INTERVAL_MS;
 }
 
 // =====================================================
@@ -970,12 +909,10 @@ void setup() {
 void loop() {
   maintainWiFi();
 
-  if (wifiConnected &&
-      (currentScreen == SCREEN_NO_WIFI || currentScreen == SCREEN_BOOT)) {
-    currentScreen = SCREEN_READY;
-  }
-
   if (!wifiConnected) {
+    deviceStatusValid = false;
+    pressedLesson = 0;
+
     currentScreen = SCREEN_NO_WIFI;
     syncDashboardFromState();
     if (millis() - lastLcdUpdate >= LCD_UPDATE_INTERVAL_MS) {
@@ -999,6 +936,7 @@ void loop() {
       stableButtonState = rawState;
 
       if (stableButtonState == LOW) {
+        pressedLesson = deviceStatusValid ? armedLesson : 0;
         pressStartTime = millis();
         longPressHandled = false;
         Serial.println("Button pressed.");
@@ -1006,16 +944,11 @@ void loop() {
         if (!longPressHandled) {
           unsigned long pressDuration = millis() - pressStartTime;
           if (pressDuration < LONG_PRESS_MS) {
-            if (!processingLock) {
-              if (currentScreen == SCREEN_READY || currentScreen == SCREEN_NO_BROWSER ||
-                  currentScreen == SCREEN_CAPTURE_SENT) {
-                if (currentScreen == SCREEN_CAPTURE_SENT || !captureCommandPending) {
-                  sendCaptureRequest();
-                }
-              } else if (currentScreen == SCREEN_NO_SESSION) {
-                lastStatusPoll = 0;
-              }
+            if (deviceStatusValid && pressedLesson && pressedLesson == armedLesson &&
+                currentScreen == SCREEN_READY && !captureCommandPending) {
+              sendCaptureRequest();
             }
+
           }
         }
         Serial.println("Button released.");
@@ -1028,77 +961,26 @@ void loop() {
       millis() - pressStartTime >= LONG_PRESS_MS) {
     longPressHandled = true;
 
-    if (!processingLock) {
-      if (currentScreen == SCREEN_READY || currentScreen == SCREEN_CAPTURE_SENT ||
-          currentScreen == SCREEN_NO_BROWSER) {
-        Serial.println("Long press detected - ending session.");
-        sendEndSession();
-      } else if (currentScreen == SCREEN_FAILED) {
-        Serial.println("Long press detected - retry processing.");
-        sendRetryProcessing();
-      }
+    if (deviceStatusValid && pressedLesson && pressedLesson == armedLesson &&
+        (currentScreen == SCREEN_READY || currentScreen == SCREEN_CAPTURE_SENT)) {
+      sendEndSession();
     }
   }
 
-  if (processingLock && (currentScreen == SCREEN_FAILED || currentScreen == SCREEN_DONE)) {
-    processingLock = false;
-  }
-
-  // --- Periodic device status polling (every 3s) ---
   if (millis() - lastStatusPoll >= STATUS_POLL_INTERVAL_MS) {
     lastStatusPoll = millis();
-    int statusResult = pollDeviceStatus(captureCount, pendingCommandAgeSeconds);
-
-    if (statusResult == 1) {
-      serverFailureCount++;
-      if (serverFailureCount >= 3) {
-        serverReachable = false;
-        if (currentScreen != SCREEN_SERVER_OFFLINE) {
-          currentScreen = SCREEN_SERVER_OFFLINE;
-        }
-        switchDjangoHost();
-      }
-    } else if (statusResult == 2) {
-      serverAuthFailed = true;
-      serverReachable = false;
-      if (currentScreen != SCREEN_AUTH_FAILED) {
-        currentScreen = SCREEN_AUTH_FAILED;
-      }
-    } else if (statusResult == 3) {
-      serverReachable = false;
-      if (currentScreen != SCREEN_SERVER_ERROR) {
-        currentScreen = SCREEN_SERVER_ERROR;
-      }
-    } else {
-      serverReachable = true;
-      serverAuthFailed = false;
-
-      if (captureCommandUnresolvedKnown && !captureCommandUnresolved) {
-        captureCommandPending = false;
-        if (currentScreen == SCREEN_CAPTURE_SENT) {
-          currentScreen = SCREEN_READY;
-        }
-      } else if (captureCommandUnresolved) {
-        captureCommandPending = true;
-        if (currentScreen == SCREEN_READY) {
-          currentScreen = SCREEN_CAPTURE_SENT;
-        }
-      }
-
-      if (currentScreen == SCREEN_SERVER_OFFLINE ||
-          currentScreen == SCREEN_SERVER_ERROR ||
-          currentScreen == SCREEN_AUTH_FAILED) {
-        currentScreen = captureCommandPending ? SCREEN_CAPTURE_SENT : SCREEN_READY;
-      }
-    }
+    pollDeviceStatus();
   }
-
-  // --- Periodic processing status polling when ending/processing/retrying ---
-  if ((currentScreen == SCREEN_ENDING || currentScreen == SCREEN_PROCESSING ||
-       currentScreen == SCREEN_RETRYING) &&
-      (millis() - lastProcessingPoll >= PROCESSING_POLL_INTERVAL_MS)) {
-    lastProcessingPoll = millis();
-    pollProcessingStatus(lastStageDetail, lastErrorSummary, lastProgress);
+  if (deviceStatusValid && !armedLesson && endedLesson) {
+    if (endedScreen == SCREEN_DONE) {
+      if (millis() - completedSince >= 3000) {
+        endedLesson = 0;
+        currentScreen = SCREEN_NO_SESSION;
+      }
+    } else if (millis() - lastProcessingPoll >= PROCESSING_POLL_INTERVAL_MS) {
+      lastProcessingPoll = millis();
+      pollProcessingStatus();
+    }
   }
 
   syncDashboardFromState();
