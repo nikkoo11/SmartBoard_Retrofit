@@ -7,7 +7,6 @@ import {
   Bell,
   Settings,
   Camera,
-  PlusCircle,
   Bot,
 } from 'lucide-vue-next'
 
@@ -37,7 +36,7 @@ export const SIDEBAR_MENUS = {
   ],
   student: [
     { key: 'dashboard', label: 'Dashboard', icon: LayoutDashboard, to: '/student' },
-    { key: 'section', label: 'My Section / Join Section', icon: PlusCircle, to: '/student#my-section' },
+    { key: 'classes', label: 'My Classes', icon: BookOpen, to: '/student/classes' },
     { key: 'pdfs', label: 'Learning Materials', icon: FileText, to: '/archive' },
     { key: 'assistant', label: 'AI Study Assistant', icon: Bot, to: '/assistant' },
     { key: 'notifications', label: 'Notifications', icon: Bell, action: 'notifications' },

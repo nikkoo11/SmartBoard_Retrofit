@@ -1,5 +1,5 @@
 <script setup>
-import { computed, nextTick, ref, watch, onMounted, onBeforeUnmount } from 'vue'
+import { computed, ref, watch, onMounted, onBeforeUnmount } from 'vue'
 import { useRoute } from 'vue-router'
 import {
   Monitor,
@@ -68,14 +68,6 @@ function toggleCollapse() {
   } catch {}
 }
 
-async function handleNavigation(item) {
-  const wasOpen = mobileOpen.value
-  closeMobile()
-  if (item.to !== route.fullPath || route.hash !== '#my-section') return
-  if (wasOpen) await nextTick()
-  document.getElementById('my-section')?.focus()
-}
-
 function closeMobile() {
   mobileOpen.value = false
 }
@@ -107,7 +99,6 @@ const userInitial = computed(() => {
 
 function isActive(item) {
   if (!item.to) return false
-  if (item.to.includes('#') || (route.path === '/student' && route.hash)) return route.fullPath === item.to
   if (route.path === item.to) return true
   if (item.to === '/sessions' && route.path.startsWith('/sessions/')) return true
   return false
@@ -193,7 +184,7 @@ function onLogout() {
           class="sb-item"
           :class="{ 'sb-item--active': isActive(item) }"
           :title="collapsed ? item.label : undefined"
-          @click="handleNavigation(item)"
+          @click="closeMobile()"
         >
           <component :is="item.icon" :size="18" class="sb-item-icon" aria-hidden="true" />
           <span v-show="!collapsed" class="sb-item-label">{{ item.label }}</span>

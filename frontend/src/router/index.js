@@ -5,6 +5,7 @@ import RegisterChoose from '../views/RegisterChoose.vue'
 import RegisterStudent from '../views/RegisterStudent.vue'
 import RegisterTeacher from '../views/RegisterTeacher.vue'
 import StudentDashboard from '../views/StudentDashboard.vue'
+import StudentClasses from '../views/StudentClasses.vue'
 import TeacherDashboard from '../views/TeacherDashboard.vue'
 import MyClasses from '../views/MyClasses.vue'
 import AdminDashboard from '../views/AdminDashboard.vue'
@@ -33,6 +34,7 @@ const routes = [
   // Role-specific dashboards
   { path: '/dashboard', component: Dashboard, meta: { roles: ['admin', 'teacher'] } },
   { path: '/student', component: StudentDashboard, meta: { roles: ['student'] } },
+  { path: '/student/classes', component: StudentClasses, meta: { roles: ['student'] } },
   { path: '/teacher', component: TeacherDashboard, meta: { roles: ['teacher'] } },
   { path: '/my-classes', component: MyClasses, meta: { roles: ['teacher'] } },
   { path: '/admin', component: AdminDashboard, meta: { roles: ['admin'] } },
@@ -84,6 +86,7 @@ const PUBLIC_ROUTES = new Set(['/login', '/register', '/register/student', '/reg
 const GUEST_ONLY_ROUTES = new Set(['/login', '/register', '/register/student', '/register/teacher'])
 
 router.beforeEach(async (to) => {
+  if (to.path === '/student' && to.hash === '#my-section') return { path: '/student/classes', replace: true }
   await ensureHydrated()
   const { isAuthenticated, role, teacherApprovalStatus } = useAuth()
 

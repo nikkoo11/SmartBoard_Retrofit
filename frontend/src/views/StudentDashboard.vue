@@ -1,20 +1,18 @@
 <script setup>
-import { ref, onMounted, computed, watch, nextTick } from 'vue'
-import { useRoute } from 'vue-router'
+import { ref, onMounted, computed } from 'vue'
 import { ArrowRight, BookOpen, Download, FileText, RefreshCw, Search } from 'lucide-vue-next'
 import { api, API_BASE } from '../services/api.js'
 
 const loading = ref(true)
 const error = ref('')
-const route = useRoute()
-const joinedCourse = ref(null)
+const classes = ref([])
 const profileState = ref('loading')
 async function loadEnrollment() {
   profileState.value = 'loading'
   try {
     const profile = await api.me()
-    if (profile.role !== 'student' || (profile.enrollment !== null && !profile.enrollment?.id)) throw new Error()
-    joinedCourse.value = profile.enrollment
+    if (profile.role !== 'student' || !Array.isArray(profile.enrollments)) throw new Error()
+    classes.value = profile.enrollments
     profileState.value = 'ready'
   } catch {
     profileState.value = 'error'
@@ -24,21 +22,9 @@ async function loadEnrollment() {
 function refresh() {
   return Promise.all([loadEnrollment(), fetchData()])
 }
-const sectionPanel = ref(null)
-function focusSection() {
-  if (route.hash === '#my-section') nextTick(() => sectionPanel.value?.focus())
-}
-watch(() => route.hash, focusSection)
-onMounted(focusSection)
 const pdfs = ref([])
 const search = ref('')
 const pdfBase = API_BASE.replace(/\/+$/, '') + '/pdfs/'
-
-// Join Section state
-const enrollmentCode = ref('')
-const enrollmentLoading = ref(false)
-const enrollmentError = ref(null)
-const enrollmentSuccess = ref(null)
 
 function formatDate(s) {
   if (!s) return '—'
@@ -65,33 +51,6 @@ async function fetchData() {
   }
 }
 
-// ---- Join Section -----------------------------------------------------------
-async function handleJoinSection() {
-  enrollmentError.value = null
-  enrollmentSuccess.value = null
-  if (enrollmentLoading.value) return
-
-  const code = (enrollmentCode.value || '').trim()
-  if (!code) {
-    enrollmentError.value = 'Enrollment code is required.'
-    return
-  }
-
-  enrollmentLoading.value = true
-  try {
-    const result = await api.joinSection({ code })
-    joinedCourse.value = result.course
-    enrollmentSuccess.value = 'Successfully enrolled in section.'
-    // The new enrollment may make more materials available.
-    await refresh()
-    enrollmentLoading.value = false
-    enrollmentCode.value = ''
-  } catch (err) {
-    enrollmentLoading.value = false
-    enrollmentError.value = err && err.message ? err.message : 'Enrollment failed. Please try again.'
-  }
-}
-
 onMounted(refresh)
 </script>
 
@@ -102,35 +61,22 @@ onMounted(refresh)
         <h1>Student Dashboard</h1>
         <p>Your classroom learning workspace.</p>
       </div>
-      <button class="btn control" :disabled="loading || profileState === 'loading' || enrollmentLoading" @click="refresh">
+      <button class="btn control" :disabled="loading || profileState === 'loading'" @click="refresh">
         <RefreshCw aria-hidden="true" /> Refresh
       </button>
     </header>
 
-    <section id="my-section" ref="sectionPanel" class="section-card" tabindex="-1" aria-labelledby="section-title">
+    <section class="section-card" aria-labelledby="classes-title">
       <div>
         <BookOpen class="section-icon" aria-hidden="true" />
-        <h2 id="section-title">{{ joinedCourse ? 'My Section' : 'My Section / Join Section' }}</h2>
-        <p v-if="profileState === 'loading'" role="status">Loading enrollment…</p>
-        <p v-else-if="profileState === 'error'" role="alert">Enrollment details are unavailable.
+        <h2 id="classes-title">My Classes</h2>
+        <p v-if="profileState === 'loading'" role="status">Loading classes...</p>
+        <p v-else-if="profileState === 'error'" role="alert">Classes are unavailable.
           <button class="btn control" @click="loadEnrollment">Retry</button>
         </p>
-        <p v-else-if="joinedCourse">{{ [joinedCourse.code, joinedCourse.name, joinedCourse.year_level, joinedCourse.section].filter(Boolean).join(' · ') }}</p>
-        <p v-else id="join-hint">To join a section, enter the code from your professor or administrator.</p>
+        <p v-else>{{ classes.length ? 'Enrolled classes: ' + classes.length : 'You have not joined a class yet.' }}</p>
       </div>
-      <form v-if="profileState === 'ready' && !joinedCourse" novalidate @submit.prevent="handleJoinSection">
-        <label for="join-section-code">Enrollment code</label>
-        <div class="form-controls">
-          <input id="join-section-code" v-model="enrollmentCode" type="text" name="code"
-            required :disabled="enrollmentLoading" aria-describedby="join-hint"
-            placeholder="Enter enrollment code" />
-          <button type="submit" class="btn join" :disabled="enrollmentLoading || !enrollmentCode">
-            {{ enrollmentLoading ? 'Joining…' : 'Join Section' }}
-          </button>
-        </div>
-      </form>
-      <p v-if="enrollmentError" class="feedback failure" role="alert">{{ enrollmentError }}</p>
-      <p v-if="enrollmentSuccess" class="feedback success" role="status">{{ enrollmentSuccess }}</p>
+      <RouterLink to="/student/classes" class="btn control">Go to My Classes <ArrowRight aria-hidden="true" /></RouterLink>
     </section>
 
     <section class="materials" aria-labelledby="materials-title">
@@ -183,7 +129,7 @@ h1 { font-size: 1.75rem; line-height: 1.25; }
 h2 { font-size: 1.125rem; }
 h3 { font-size: .9375rem; }
 p { color: #50637a; }
-.heading, .form-controls, .actions, .archive, .document, li, .notice { display: flex; align-items: center; gap: .65rem; }
+.heading, .actions, .archive, .document, li, .notice { display: flex; align-items: center; gap: .65rem; }
 .heading, li { justify-content: space-between; }
 .heading p, .section-card p { margin-top: .4rem; }
 .student-home svg { width: 1.1rem; height: 1.1rem; flex-shrink: 0; }
@@ -198,15 +144,8 @@ p { color: #50637a; }
 .section-card .section-icon { width: 1.55rem; height: 1.55rem; margin-bottom: .5rem; }
 .section-card h2 { color: white; font-size: 1.4rem; }
 .section-card p { color: #d8e6f4; }
-.section-card label { display: block; font-size: .875rem; font-weight: 600; margin-bottom: .4rem; }
 input { min-width: 0; min-height: 44px; background: white; color: #11253f; border: 1px solid #adbdcd; }
 input::placeholder { color: #596d80; opacity: 1; }
-.join { min-height: 44px; background: #e2edfa; color: #11253f; }
-.join:hover:enabled { background: white; }
-.join:disabled { opacity: .7; }
-.section-card .feedback { grid-column: 1 / -1; margin: 0; padding: .6rem .85rem; border-radius: 6px; }
-.section-card .failure { color: #782626; background: #ffebeb; }
-.section-card .success { color: #14513b; background: #e0f5e9; }
 .materials { min-width: 0; padding: 20px; border: 1px solid #d9e2ec; background: white; }
 .archive { color: #305982; font-weight: 600; min-height: 40px; }
 .archive:hover { text-decoration: underline; }
