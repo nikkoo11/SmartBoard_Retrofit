@@ -44,7 +44,7 @@ from .tasks import (
     enqueue_retry_session,
     ensure_capture_ocr_task,
 )
-from rest_framework.exceptions import PermissionDenied
+from rest_framework.exceptions import PermissionDenied, ValidationError
 from .permissions import (IsAdminRole, IsAdminOrReadOnly, IsAdminOrTeacherRole,
                           OwnedQuerysetMixin, can_access_session, role_of, is_student)
 from .pdf_access import visible_pdfs
@@ -832,7 +832,15 @@ class PdfDocumentViewSet(OwnedQuerysetMixin, mixins.ListModelMixin, mixins.Retri
     owner_lookup = 'session__owner'
 
     def get_queryset(self):
-        return visible_pdfs(self.request.user)
+        queryset = visible_pdfs(self.request.user)
+        if self.action != 'list' or 'course_id' not in self.request.query_params:
+            return queryset
+        values = self.request.query_params.getlist('course_id')
+        value = values[0]
+        if (len(values) != 1 or len(value) > 19 or not value.isascii() or not value.isdecimal()
+                or not 0 < int(value) <= 2**63 - 1):
+            raise ValidationError({'course_id': 'Expected one positive integer course ID.'})
+        return queryset.filter(session__course_id=int(value))
 
     def get_permissions(self):
         if self.action == 'destroy':

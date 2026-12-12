@@ -31,7 +31,7 @@ test('student navigation uses distinct role-scoped pages and redirects the old h
   assert.ok(router.includes("path: '/my-classes', component: MyClasses, meta: { roles: ['teacher']"))
   assert.ok(router.includes("to.path === '/student' && to.hash === '#my-section'"))
   assert.ok(router.includes("return { path: '/student/classes', replace: true }"))
-  assert.ok(source.includes('to="/archive">View all Learning Materials'))
+  assert.ok(source.includes("path: '/archive', query: { course_id: course.id }"))
 })
 
 test('join refresh replaces membership list, including duplicate success', async () => {

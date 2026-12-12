@@ -47,9 +47,9 @@ onMounted(load)
   <section class="classes">
     <h1>My Classes</h1>
     <form @submit.prevent="join">
-      <label for="class-code">Enrollment code</label>
+      <label for="join-class">Enrollment code</label>
       <div class="controls">
-        <input id="class-code" v-model="code" required autocomplete="off" :disabled="submitting" />
+        <input id="join-class" v-model="code" required autocomplete="off" :disabled="submitting" />
         <button class="btn" :disabled="submitting || state !== 'ready' || !code.trim()">
           {{ submitting ? 'Joining…' : 'Join Class' }}
         </button>
@@ -71,7 +71,7 @@ onMounted(load)
           <template v-if="course.section"><dt>Section</dt><dd>{{ course.section }}</dd></template>
           <template v-if="course.assigned_professor"><dt>Professor</dt><dd>{{ course.assigned_professor.username }}</dd></template>
         </dl>
-        <RouterLink to="/archive">View all Learning Materials <ArrowRight :size="16" aria-hidden="true" /></RouterLink>
+        <RouterLink :to="{ path: '/archive', query: { course_id: course.id } }">View Learning Materials <ArrowRight :size="16" aria-hidden="true" /></RouterLink>
       </li>
     </ul>
   </section>

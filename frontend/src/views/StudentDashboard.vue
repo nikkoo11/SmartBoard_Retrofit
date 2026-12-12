@@ -1,11 +1,13 @@
 <script setup>
-import { ref, onMounted, computed } from 'vue'
-import { ArrowRight, BookOpen, Download, FileText, RefreshCw, Search } from 'lucide-vue-next'
+import { ref, onMounted } from 'vue'
+import { ArrowRight, BookOpen, Download, FileText, RefreshCw, Bot } from 'lucide-vue-next'
 import { api, API_BASE } from '../services/api.js'
 
 const loading = ref(true)
 const error = ref('')
 const classes = ref([])
+const identity = ref('')
+const total = ref(null)
 const profileState = ref('loading')
 async function loadEnrollment() {
   profileState.value = 'loading'
@@ -13,6 +15,7 @@ async function loadEnrollment() {
     const profile = await api.me()
     if (profile.role !== 'student' || !Array.isArray(profile.enrollments)) throw new Error()
     classes.value = profile.enrollments
+    identity.value = profile.display_name || profile.username || ''
     profileState.value = 'ready'
   } catch {
     profileState.value = 'error'
@@ -23,7 +26,6 @@ function refresh() {
   return Promise.all([loadEnrollment(), fetchData()])
 }
 const pdfs = ref([])
-const search = ref('')
 const pdfBase = API_BASE.replace(/\/+$/, '') + '/pdfs/'
 
 function formatDate(s) {
@@ -31,10 +33,6 @@ function formatDate(s) {
   try { return new Date(s).toLocaleDateString(undefined, { year: 'numeric', month: 'short', day: 'numeric' }) } catch { return s }
 }
 
-const filteredPdfs = computed(() => {
-  const query = search.value.trim().toLowerCase()
-  return pdfs.value.filter(p => [p.session_title, p.course_name].some(value => (value || '').toLowerCase().includes(query)))
-})
 
 async function fetchData() {
   loading.value = true
@@ -43,7 +41,8 @@ async function fetchData() {
     const data = await api.pdfs()
     const list = Array.isArray(data) ? data : data.results
     if (!Array.isArray(list)) throw new Error('Invalid materials list')
-    pdfs.value = list
+    pdfs.value = list.slice(0, 5)
+    total.value = Number.isSafeInteger(data.count) && data.count >= 0 ? data.count : null
   } catch {
     error.value = 'Learning materials are unavailable. Please retry.'
   } finally {
@@ -59,7 +58,7 @@ onMounted(refresh)
     <header class="heading">
       <div>
         <h1>Student Dashboard</h1>
-        <p>Your classroom learning workspace.</p>
+        <p>Welcome{{ identity ? ', ' + identity : '' }}.</p>
       </div>
       <button class="btn control" :disabled="loading || profileState === 'loading'" @click="refresh">
         <RefreshCw aria-hidden="true" /> Refresh
@@ -69,26 +68,35 @@ onMounted(refresh)
     <section class="section-card" aria-labelledby="classes-title">
       <div>
         <BookOpen class="section-icon" aria-hidden="true" />
-        <h2 id="classes-title">My Classes</h2>
+        <h2 id="classes-title">Enrolled classes</h2>
         <p v-if="profileState === 'loading'" role="status">Loading classes...</p>
         <p v-else-if="profileState === 'error'" role="alert">Classes are unavailable.
           <button class="btn control" @click="loadEnrollment">Retry</button>
         </p>
-        <p v-else>{{ classes.length ? 'Enrolled classes: ' + classes.length : 'You have not joined a class yet.' }}</p>
+        <p v-else>{{ classes.length }}</p>
       </div>
-      <RouterLink to="/student/classes" class="btn control">Go to My Classes <ArrowRight aria-hidden="true" /></RouterLink>
+      <div>
+        <FileText class="section-icon" aria-hidden="true" />
+        <h2>Learning materials</h2>
+        <p v-if="loading">Loading…</p>
+        <p v-else-if="error || total === null">Total unavailable</p>
+        <p v-else>{{ total }}</p>
+      </div>
     </section>
+
+    <nav class="quick" aria-label="Student quick actions">
+      <RouterLink to="/student/classes"><BookOpen /> My Classes</RouterLink>
+      <RouterLink to="/student/classes#join-class">Join Class</RouterLink>
+      <RouterLink to="/archive"><FileText /> Learning Materials</RouterLink>
+      <RouterLink to="/assistant"><Bot /> AI Study Assistant</RouterLink>
+    </nav>
 
     <section class="materials" aria-labelledby="materials-title">
       <div class="heading">
-        <h2 id="materials-title">Learning Materials</h2>
+        <h2 id="materials-title">Recent learning materials</h2>
         <RouterLink class="archive" to="/archive" aria-label="View all learning materials">
           View all <ArrowRight aria-hidden="true" />
         </RouterLink>
-      </div>
-      <div class="search-box">
-        <Search aria-hidden="true" />
-        <input v-model="search" type="search" aria-label="Search learning materials" placeholder="Search by lesson or course" />
       </div>
 
       <p v-if="loading" class="notice" role="status">Loading materials…</p>
@@ -96,11 +104,11 @@ onMounted(refresh)
         <span role="alert">{{ error }}</span>
         <button class="btn control" @click="fetchData">Retry</button>
       </div>
-      <p v-else-if="!filteredPdfs.length" class="notice" role="status">
-        {{ pdfs.length ? 'No materials match your search.' : 'No learning materials are available to you yet.' }}
+      <p v-else-if="!pdfs.length" class="notice" role="status">
+        No learning materials are available to you yet.
       </p>
       <ul v-else>
-        <li v-for="pdf in filteredPdfs" :key="pdf.id">
+        <li v-for="pdf in pdfs" :key="pdf.id">
           <div class="document">
             <span class="file-icon"><FileText aria-hidden="true" /></span>
             <div>
@@ -149,9 +157,6 @@ input::placeholder { color: #596d80; opacity: 1; }
 .materials { min-width: 0; padding: 20px; border: 1px solid #d9e2ec; background: white; }
 .archive { color: #305982; font-weight: 600; min-height: 40px; }
 .archive:hover { text-decoration: underline; }
-.search-box { position: relative; margin: .75rem 0 1rem; }
-.search-box svg { position: absolute; left: .85rem; top: 50%; transform: translateY(-50%); color: #50637a; pointer-events: none; }
-.search-box input { width: 100%; padding-left: 2.5rem; }
 .notice { flex-wrap: wrap; padding: .8rem 1rem; border-radius: 8px; background: #f3f6fa; color: #50637a; }
 ul { list-style: none; padding: 0; }
 li { border-top: 1px solid #e2e8f0; padding: .875rem 0; }
@@ -168,4 +173,7 @@ li:last-child { padding-bottom: 0; }
   .actions { margin-top: .2rem; }
   .btn { min-height: 44px; }
 }
+.quick { display:flex; flex-wrap:wrap; gap:.65rem; }
+.quick a { display:inline-flex; align-items:center; gap:.4rem; min-height:44px; padding:.5rem .85rem; border:1px solid #d9e2ec; background:white; border-radius:8px; color:#305982; font-weight:600; }
+.section-card p { font-size:1.25rem; }
 </style>

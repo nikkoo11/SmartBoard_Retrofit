@@ -295,6 +295,42 @@ class StudentCourseIsolationTests(APITestCase):
             with self.subTest(url=url):
                 self.assertIn(self.client.post(url).status_code, (403, 404))
 
+    def test_course_filter_intersects_memberships_before_search_and_pagination(self):
+        self.student_dsp.student_profile.enrollments.create(course=self.course_math)
+        third = Course.objects.create(name=self.course_dsp.name, code=self.course_dsp.code,
+                                      section=self.course_dsp.section)
+        lesson = LessonSession.objects.create(course=third, date='2026-11-02', owner=self.t1)
+        PdfDocument.objects.create(session=lesson, file='pdfs/private.pdf')
+        PdfDocument.objects.bulk_create([PdfDocument(session=self.s_dsp, file='pdfs/test.pdf') for _ in range(20)])
+        self.client.force_authenticate(self.student_dsp)
+        def listing(course_id, **params):
+            response = self.client.get('/api/pdfs/', {'course_id': course_id, **params})
+            self.assertEqual(response.status_code, 200)
+            return response.data
+
+        first = listing(self.course_dsp.pk, search='DSP')
+        self.assertEqual((first['count'], len(first['results'])), (21, 20))
+        self.assertEqual(len(listing(self.course_dsp.pk, search='DSP', page=2)['results']), 1)
+        self.assertEqual(listing(self.course_dsp.pk, search='MATH')['count'], 0)
+        self.assertEqual([p['id'] for p in listing(self.course_math.pk)['results']], [self.pdf_math.pk])
+        self.assertEqual(listing(third.pk), listing(third.pk + 1000))
+        self.assertEqual(listing(third.pk)['count'], 0)
+        self.client.force_authenticate(self.student_legacy)
+        self.assertEqual(listing(self.course_dsp.pk)['count'], 0)
+        self.client.force_authenticate(self.admin)
+        self.assertEqual(listing(third.pk)['count'], 1)
+        lesson.owner = self.admin
+        lesson.save(update_fields=['owner'])
+        self.client.force_authenticate(self.t1)
+        self.assertEqual(listing(third.pk)['count'], 0)
+        self.assertEqual(listing(self.course_math.pk)['count'], 1)
+
+    def test_malformed_course_filters(self):
+        self.client.force_authenticate(self.student_dsp)
+        for value in ('', 'abc', '-1', '0', '2.5', str(2**63), ['1', '2']):
+            with self.subTest(value=value):
+                self.assertEqual(self.client.get('/api/pdfs/', {'course_id': value}).status_code, 400)
+
     def test_student_sees_only_enrolled_course_pdfs(self):
         self.client.force_authenticate(self.student_dsp)
         ids = [p['id'] for p in items(self.client.get('/api/pdfs/'))]
