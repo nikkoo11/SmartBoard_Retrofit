@@ -142,6 +142,8 @@ class AssignmentMigrationTest(TransactionTestCase):
         before = [('core', '0021_checkpoint1_capture_ocr_foundation')]
         after = [('core', '0022_course_assigned_professor')]
         executor = MigrationExecutor(connection)
+        latest = executor.loader.graph.leaf_nodes()
+        self.addCleanup(lambda: MigrationExecutor(connection).migrate(latest))
         executor.migrate(before)
         try:
             apps = executor.loader.project_state(before).apps

@@ -297,6 +297,19 @@ class StudentProfile(models.Model):
         return f'{self.student_id or "-"} - {self.user.username}'
 
 
+class StudentEnrollment(models.Model):
+    """One membership; created_at records row creation, not historical enrollment."""
+
+    student = models.ForeignKey(StudentProfile, on_delete=models.CASCADE, related_name='enrollments')
+    course = models.ForeignKey(Course, on_delete=models.CASCADE, related_name='student_enrollments')
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        constraints = [
+            models.UniqueConstraint(fields=['student', 'course'], name='unique_student_course_membership'),
+        ]
+
+
 def generate_registration_code():
     """Generate a secure, non-sequential registration code."""
     import secrets
