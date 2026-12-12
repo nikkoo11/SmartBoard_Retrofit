@@ -6,6 +6,7 @@ import RegisterStudent from '../views/RegisterStudent.vue'
 import RegisterTeacher from '../views/RegisterTeacher.vue'
 import StudentDashboard from '../views/StudentDashboard.vue'
 import TeacherDashboard from '../views/TeacherDashboard.vue'
+import MyClasses from '../views/MyClasses.vue'
 import AdminDashboard from '../views/AdminDashboard.vue'
 import TeacherApprovals from '../views/TeacherApprovals.vue'
 import Courses from '../views/Courses.vue'
@@ -33,6 +34,7 @@ const routes = [
   { path: '/dashboard', component: Dashboard, meta: { roles: ['admin', 'teacher'] } },
   { path: '/student', component: StudentDashboard, meta: { roles: ['student'] } },
   { path: '/teacher', component: TeacherDashboard, meta: { roles: ['teacher'] } },
+  { path: '/my-classes', component: MyClasses, meta: { roles: ['teacher'] } },
   { path: '/admin', component: AdminDashboard, meta: { roles: ['admin'] } },
   { path: '/admin/teacher-approvals', component: TeacherApprovals, meta: { roles: ['admin'] } },
   { path: '/courses', component: Courses },
@@ -40,7 +42,7 @@ const routes = [
   { path: '/sessions/:id', component: SessionDetail, meta: { roles: ['admin', 'teacher'] } },
   { path: '/capture', component: WhiteboardCapture, meta: { roles: ['admin', 'teacher'] } },
   { path: '/archive', component: PdfArchive },
-  { path: '/assistant', component: AiAssistant },
+  { path: '/assistant', component: AiAssistant, meta: { roles: ['student'] } },
   { path: '/settings', component: Settings, meta: { roles: ['admin'] } },
   { path: '/help', component: HelpSupport },
   { path: '/pending-approval', component: PendingTeacher },

@@ -1,3 +1,5 @@
+from time import monotonic
+
 from django.conf import settings
 from django.shortcuts import get_object_or_404
 from rest_framework import serializers
@@ -35,12 +37,13 @@ class QuestionSerializer(serializers.Serializer):
 @throttle_classes([StudyThrottle])
 @parser_classes([JSONParser])
 def ask(request):
+    started = monotonic()
     payload = QuestionSerializer(data=request.data)
     payload.is_valid(raise_exception=True)
     fields = payload.validated_data
     pdf = get_object_or_404(visible_pdfs(request.user), pk=fields['pdf_id'])
     try:
-        answer = service.answer_question(service.read_lesson(pdf), fields['question'])
+        answer = service.answer_question(service.read_lesson(pdf), fields['question'], started=started)
     except service.AssistantError as exc:
         return Response({'detail': str(exc)}, status=exc.status)
     source = PdfDocumentSerializer(pdf, context={'request': request}).data

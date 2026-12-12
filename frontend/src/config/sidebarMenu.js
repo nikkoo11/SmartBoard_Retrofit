@@ -8,6 +8,7 @@ import {
   Settings,
   Camera,
   PlusCircle,
+  Bot,
 } from 'lucide-vue-next'
 
 /**
@@ -27,6 +28,7 @@ export const SIDEBAR_MENUS = {
   ],
   teacher: [
     { key: 'dashboard', label: 'Dashboard', icon: LayoutDashboard, to: '/teacher' },
+    { key: 'classes', label: 'My Classes', icon: BookOpen, to: '/my-classes' },
     { key: 'capture', label: 'Capture & Review', icon: Camera, to: '/capture' },
     { key: 'sessions', label: 'My Lesson Sessions', icon: Calendar, to: '/sessions' },
     { key: 'pdfs', label: 'PDF Archive', icon: FileText, to: '/archive' },
@@ -37,6 +39,7 @@ export const SIDEBAR_MENUS = {
     { key: 'dashboard', label: 'Dashboard', icon: LayoutDashboard, to: '/student' },
     { key: 'section', label: 'My Section / Join Section', icon: PlusCircle, to: '/student#my-section' },
     { key: 'pdfs', label: 'Learning Materials', icon: FileText, to: '/archive' },
+    { key: 'assistant', label: 'AI Study Assistant', icon: Bot, to: '/assistant' },
     { key: 'notifications', label: 'Notifications', icon: Bell, action: 'notifications' },
   ],
 }

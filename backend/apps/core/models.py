@@ -3,6 +3,13 @@ from django.conf import settings
 from django.db import models
 
 class Course(models.Model):
+    assigned_professor = models.ForeignKey(
+        'TeacherProfile', null=True, blank=True, on_delete=models.SET_NULL,
+        related_name='managed_classes', limit_choices_to={
+            'approval_status': 'approved', 'user__is_active': True,
+            'user__is_superuser': False, 'user__student_profile__isnull': True,
+        },
+    )
     code = models.CharField(max_length=50)
     name = models.CharField(max_length=200)
     year_level = models.CharField(max_length=50, blank=True, default='')

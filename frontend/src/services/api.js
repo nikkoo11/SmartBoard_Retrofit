@@ -13,10 +13,11 @@ function getCookie(name) {
 
 const UNSAFE_METHODS = new Set(['POST', 'PUT', 'PATCH', 'DELETE'])
 
-async function ensureCsrfCookie() {
+async function ensureCsrfCookie(signal) {
   const res = await fetch(`${API_BASE}/csrf-token/`, {
     method: 'GET',
     credentials: 'include',
+    signal,
   })
   if (!res.ok) {
     throw new Error(`CSRF acquisition failed: ${res.status}`)
@@ -39,7 +40,7 @@ async function request(path, options = {}) {
   }
 
   if (UNSAFE_METHODS.has(method) && !options.skipCsrf) {
-    await ensureCsrfCookie()
+    await ensureCsrfCookie(options.signal)
     const token = csrfTokenValue || getCookie(CSRF_COOKIE_NAME)
     if (token) headers.set(CSRF_HEADER_NAME, token)
   }
@@ -110,6 +111,10 @@ export const api = {
     const query = search ? `?search=${encodeURIComponent(search)}` : ''
     return request(`/courses/${query}`)
   },
+  assignmentCandidates: () => request('/assignment-candidates/'),
+  myClasses: () => request('/my-classes/'),
+  classStudents: id => request('/my-classes/' + id + '/students/'),
+  changeClassCode: (id, data) => request('/my-classes/' + id + '/code/', { method: 'POST', body: data }),
   createCourse: (data) => request('/courses/', { method: 'POST', body: data }),
   updateCourse: (id, data) => request(`/courses/${id}/`, { method: 'PATCH', body: data }),
   deleteCourse: (id) => request(`/courses/${id}/`, { method: 'DELETE' }),
@@ -136,6 +141,9 @@ export const api = {
   ocrCapture: (id, query) => request(`/captures/${id}/ocr/?${query}`, { method: 'POST' }),
   cleanCapture: (id) => request(`/captures/${id}/clean/`, { method: 'POST' }),
   pdfs: (params = '') => request(`/pdfs/${params}`),
+  askLesson: (pdf_id, question, signal) => request('/assistant/ask/', {
+    method: 'POST', body: { pdf_id, question }, signal,
+  }),
   pdf: (id) => request(`/pdfs/${id}/`),
   deletePdf: (id) => request(`/pdfs/${id}/`, { method: 'DELETE' }),
   // Device processing endpoints

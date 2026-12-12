@@ -4,6 +4,7 @@ Run:
     python manage.py test apps.core.test_student_enrollment --noinput
 """
 from django.contrib.auth import get_user_model
+from django.db import connections
 from django.test import TestCase, TransactionTestCase
 from django.core.cache import cache
 from rest_framework.test import APIClient
@@ -279,15 +280,18 @@ class StudentEnrollmentConcurrencyTests(TransactionTestCase):
         results_lock = threading.Lock()
 
         def enroll(student_index):
-            client = APIClient()
-            client.force_authenticate(self.students[student_index])
-            response = client.post(
-                '/api/student/join-section/',
-                {'code': self.code.code},
-                format='json',
-            )
-            with results_lock:
-                results.append(response.status_code)
+            try:
+                client = APIClient()
+                client.force_authenticate(self.students[student_index])
+                response = client.post(
+                    '/api/student/join-section/',
+                    {'code': self.code.code},
+                    format='json',
+                )
+                with results_lock:
+                    results.append(response.status_code)
+            finally:
+                connections.close_all()
 
         threads = []
         for i in range(5):
@@ -323,15 +327,18 @@ class StudentEnrollmentConcurrencyTests(TransactionTestCase):
         results_lock = threading.Lock()
 
         def enroll(student_index):
-            client = APIClient()
-            client.force_authenticate(self.students[student_index])
-            response = client.post(
-                '/api/student/join-section/',
-                {'code': self.code.code},
-                format='json',
-            )
-            with results_lock:
-                results.append(response.status_code)
+            try:
+                client = APIClient()
+                client.force_authenticate(self.students[student_index])
+                response = client.post(
+                    '/api/student/join-section/',
+                    {'code': self.code.code},
+                    format='json',
+                )
+                with results_lock:
+                    results.append(response.status_code)
+            finally:
+                connections.close_all()
 
         threads = []
         for i in range(2):

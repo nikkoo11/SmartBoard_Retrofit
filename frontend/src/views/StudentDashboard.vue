@@ -8,6 +8,22 @@ const loading = ref(true)
 const error = ref('')
 const route = useRoute()
 const joinedCourse = ref(null)
+const profileState = ref('loading')
+async function loadEnrollment() {
+  profileState.value = 'loading'
+  try {
+    const profile = await api.me()
+    if (profile.role !== 'student' || (profile.enrollment !== null && !profile.enrollment?.id)) throw new Error()
+    joinedCourse.value = profile.enrollment
+    profileState.value = 'ready'
+  } catch {
+    profileState.value = 'error'
+  }
+}
+
+function refresh() {
+  return Promise.all([loadEnrollment(), fetchData()])
+}
 const sectionPanel = ref(null)
 function focusSection() {
   if (route.hash === '#my-section') nextTick(() => sectionPanel.value?.focus())
@@ -66,9 +82,9 @@ async function handleJoinSection() {
     const result = await api.joinSection({ code })
     joinedCourse.value = result.course
     enrollmentSuccess.value = 'Successfully enrolled in section.'
-    enrollmentLoading.value = false
     // The new enrollment may make more materials available.
-    await fetchData()
+    await refresh()
+    enrollmentLoading.value = false
     enrollmentCode.value = ''
   } catch (err) {
     enrollmentLoading.value = false
@@ -76,7 +92,7 @@ async function handleJoinSection() {
   }
 }
 
-onMounted(fetchData)
+onMounted(refresh)
 </script>
 
 <template>
@@ -86,7 +102,7 @@ onMounted(fetchData)
         <h1>Student Dashboard</h1>
         <p>Your classroom learning workspace.</p>
       </div>
-      <button class="btn control" :disabled="loading" @click="fetchData">
+      <button class="btn control" :disabled="loading || profileState === 'loading' || enrollmentLoading" @click="refresh">
         <RefreshCw aria-hidden="true" /> Refresh
       </button>
     </header>
@@ -95,10 +111,14 @@ onMounted(fetchData)
       <div>
         <BookOpen class="section-icon" aria-hidden="true" />
         <h2 id="section-title">{{ joinedCourse ? 'My Section' : 'My Section / Join Section' }}</h2>
-        <p v-if="joinedCourse">{{ [joinedCourse.code, joinedCourse.name, joinedCourse.section].filter(Boolean).join(' · ') }}</p>
+        <p v-if="profileState === 'loading'" role="status">Loading enrollment…</p>
+        <p v-else-if="profileState === 'error'" role="alert">Enrollment details are unavailable.
+          <button class="btn control" @click="loadEnrollment">Retry</button>
+        </p>
+        <p v-else-if="joinedCourse">{{ [joinedCourse.code, joinedCourse.name, joinedCourse.year_level, joinedCourse.section].filter(Boolean).join(' · ') }}</p>
         <p v-else id="join-hint">To join a section, enter the code from your professor or administrator.</p>
       </div>
-      <form v-if="!joinedCourse" novalidate @submit.prevent="handleJoinSection">
+      <form v-if="profileState === 'ready' && !joinedCourse" novalidate @submit.prevent="handleJoinSection">
         <label for="join-section-code">Enrollment code</label>
         <div class="form-controls">
           <input id="join-section-code" v-model="enrollmentCode" type="text" name="code"

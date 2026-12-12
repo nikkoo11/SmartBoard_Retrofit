@@ -156,11 +156,25 @@ def _validate_jpeg_upload(file_obj):
 
 
 class CourseViewSet(viewsets.ModelViewSet):
-    queryset = Course.objects.all().order_by('code')
+    queryset = Course.objects.select_related('assigned_professor__user').order_by('code')
     serializer_class = CourseSerializer
     permission_classes = [IsAdminOrReadOnly]
     filter_backends = [filters.SearchFilter]
     search_fields = ['name', 'code', 'section']
+
+    @transaction.atomic
+    def create(self, request, *args, **kwargs):
+        return super().create(request, *args, **kwargs)
+
+    @transaction.atomic
+    def update(self, request, *args, **kwargs):
+        return super().update(request, *args, **kwargs)
+
+    def get_queryset(self):
+        qs = super().get_queryset()
+        if self.action in ('update', 'partial_update'):
+            return qs.select_for_update(of=('self',))
+        return qs
 
 class CourseMeetingViewSet(viewsets.ModelViewSet):
     queryset = CourseMeeting.objects.select_related('course').order_by('course', 'weekday', 'start_time')
@@ -1713,9 +1727,12 @@ def student_join_section(request):
 
     try:
         with transaction.atomic():
-            # Lock the enrollment code row to prevent concurrent over-use.
+            # Use the same course-first order as code rotation. Re-read the
+            # code under lock so a rotation while waiting invalidates it.
+            course_id = SectionEnrollmentCode.objects.values_list('course_id', flat=True).get(code=code)
+            course = Course.objects.select_for_update().get(pk=course_id)
             enrollment_code = SectionEnrollmentCode.objects.select_for_update().get(
-                code=code)
+                course_id=course_id, code=code)
 
             # Validate code: active, not expired, not at max uses.
             if not enrollment_code.is_valid():
@@ -1724,7 +1741,7 @@ def student_join_section(request):
 
             # Get the student's profile.
             try:
-                student_profile = request.user.student_profile
+                student_profile = StudentProfile.objects.select_for_update().get(user=request.user)
             except StudentProfile.DoesNotExist:
                 return Response({'detail': 'Student profile not found.'},
                                 status=status.HTTP_400_BAD_REQUEST)
@@ -1733,9 +1750,6 @@ def student_join_section(request):
             if student_profile.course_id is not None:
                 return Response({'detail': 'Student is already enrolled in a course.'},
                                 status=status.HTTP_400_BAD_REQUEST)
-
-            # Get the associated course.
-            course = enrollment_code.course
 
             # Assign academic fields and course from Course (source of truth).
             # Program is intentionally left empty: Course.code is a subject
@@ -1761,7 +1775,7 @@ def student_join_section(request):
                 'section': student_profile.section,
             }, status=status.HTTP_200_OK)
 
-    except SectionEnrollmentCode.DoesNotExist:
+    except (SectionEnrollmentCode.DoesNotExist, Course.DoesNotExist):
         return Response({'detail': 'Invalid enrollment code.'},
                         status=status.HTTP_400_BAD_REQUEST)
 
@@ -1779,14 +1793,22 @@ def auth_logout(request):
 def auth_me(request):
     """Return safe information about the currently authenticated user."""
     user = request.user
-    return Response({
+    data = {
         'id': user.pk,
         'username': _safe_username(user),
         'display_name': _safe_username(user),
         'role': role_of(user),
         'teacher_approval_status': _teacher_approval_status(user),
         'is_authenticated': True,
-    })
+    }
+    if data['role'] == 'student':
+        profile = StudentProfile.objects.select_related('course').get(user=user)
+        course = profile.course
+        data['enrollment'] = {
+            'id': course.pk, 'code': course.code, 'name': course.name,
+            'year_level': profile.year_level, 'section': profile.section,
+        } if course else None
+    return Response(data)
 
 
 @ensure_csrf_cookie

@@ -1,5 +1,8 @@
-import os
-from io import BytesIO
+import asyncio
+import json
+from types import SimpleNamespace
+
+import httpx
 from tempfile import TemporaryDirectory
 from unittest.mock import patch
 
@@ -7,15 +10,85 @@ from django.conf import settings
 from django.contrib.auth import get_user_model
 from django.core.cache import cache
 from django.core.files.base import ContentFile
-from django.test import override_settings
-from google.genai.errors import APIError
-from reportlab.pdfgen.canvas import Canvas
+from django.test import SimpleTestCase, override_settings
+from apps.core.pdf_service import build_capture_pdf
 from rest_framework.test import APITestCase
 
 from apps.core.models import Course, LessonSession, PdfDocument, StudentProfile, TeacherProfile
+from . import service
 from .service import MODEL
 
 
+def archive(text):
+    session = SimpleNamespace(course=SimpleNamespace(code='Private', name='Metadata'),
+                              title='Hidden title', date='today')
+    return build_capture_pdf(SimpleNamespace(session=session, image=None, extracted_text=text))
+
+
+def completion(answer='An orbit is a curved path.'):
+    return httpx.Response(200, json={'choices': [{'finish_reason': 'stop', 'message': {
+        'content': answer, 'reasoning': 'never return this'}}]})
+
+
+@override_settings(GROQ_API_KEY='fixture-key', GROQ_MODEL=MODEL)
+class AssistantDiagnosticsTests(SimpleTestCase):
+    def setUp(self):
+        self.post = self.enterContext(patch.object(httpx.AsyncClient, 'post'))
+        self.data = archive('Corrected lesson')
+
+    def failure(self, status):
+        with self.assertRaises(service.AssistantError) as result:
+            service.answer_question(self.data, 'private question')
+        self.assertEqual(result.exception.status, status)
+
+    def test_configuration(self):
+        for config in ({'GROQ_API_KEY': ''}, {'GROQ_MODEL': 'other'}):
+            with override_settings(**config):
+                self.failure(503)
+        self.post.assert_not_called()
+
+    def test_extraction_precedes_provider(self):
+        for self.data in (archive(''), b'not a PDF'):
+            self.failure(422)
+        self.post.assert_not_called()
+
+    def test_rate_limits_and_retry_budget(self):
+        temporary = httpx.Response(429, headers={'retry-after': '0'})
+        self.post.side_effect = [temporary, completion('ok')]
+        self.assertEqual(service.answer_question(self.data, 'Explain'), 'ok')
+        self.assertEqual(self.post.await_count, 2)
+        self.post.reset_mock()
+        self.post.side_effect = [httpx.Response(503, headers={'retry-after':'0'})] * 2
+        self.failure(503)
+        self.assertEqual(self.post.await_count, 2)
+
+    def test_permanent_or_unconfirmed_failures_do_not_retry(self):
+        for response, status in [
+            (httpx.Response(401), 503), (httpx.Response(400), 502), (httpx.Response(404), 503),
+            (httpx.Response(429, headers={'retry-after':'300'}), 503),
+            (httpx.Response(429, headers={'retry-after':'0','x-ratelimit-remaining-requests':'0'}), 503),
+            (httpx.Response(429, headers={'retry-after':'0'}, text='Tokens per day'), 503),
+            (httpx.Response(429), 503), (completion('  '), 502),
+            (httpx.Response(200, text='private invalid JSON'), 502), (httpx.Response(200, json={}), 502),
+        ]:
+            self.post.reset_mock()
+            self.post.return_value = response
+            with self.assertLogs(service.logger) as logs:
+                self.failure(status)
+            self.post.assert_awaited_once()
+            for private in ('fixture-key', 'private', 'Corrected lesson'):
+                self.assertNotIn(private, str(logs.output))
+
+    @override_settings(ASSISTANT_TIMEOUT_MS=750)
+    def test_overall_deadline(self):
+        async def stalled(*args, **kwargs):
+            await asyncio.sleep(2)
+        self.post.side_effect = stalled
+        self.failure(504)
+        self.post.assert_awaited_once()
+
+
+@override_settings(GROQ_API_KEY='fixture-key', GROQ_MODEL=MODEL)
 class StudyAssistantTests(APITestCase):
     url = '/api/assistant/ask/'
 
@@ -38,11 +111,7 @@ class StudyAssistantTests(APITestCase):
         cls.ordinary = users.create_user('ordinary')
         cls.unassigned = users.create_user('unassigned')
         StudentProfile.objects.create(user=cls.unassigned, student_id='U')
-        buffer = BytesIO()
-        document = Canvas(buffer)
-        document.drawString(30, 500, 'An orbit is a curved path.')
-        document.save()
-        cls.pdf_bytes = buffer.getvalue()
+        cls.pdf_bytes = archive('Professor-corrected orbit definition.')
         for code in ('PHY', 'CHEM'):
             course = Course.objects.create(code=code, name=code, section='A', year_level='1')
             session = LessonSession.objects.create(course=course, owner=cls.teacher, title='Lesson',
@@ -57,14 +126,7 @@ class StudyAssistantTests(APITestCase):
     def setUp(self):
         cache.clear()
         self.addCleanup(cache.clear)
-        key = patch.dict(os.environ, GEMINI_API_KEY='mock-only')
-        key.start()
-        self.addCleanup(key.stop)
-        sdk = patch('google.genai.Client')
-        self.sdk = sdk.start()
-        self.addCleanup(sdk.stop)
-        self.generate = self.sdk.return_value.__enter__.return_value.models.generate_content
-        self.generate.return_value.text = 'An orbit is a curved path.'
+        self.post = self.enterContext(patch.object(httpx.AsyncClient, 'post', return_value=completion()))
         self.client.force_authenticate(self.student)
 
     def ask(self, **fields):
@@ -79,14 +141,18 @@ class StudyAssistantTests(APITestCase):
         self.assertEqual((source['id'], source['session_title'], source['course_name']),
                          (self.own.pk, 'Lesson', 'PHY'))
         self.assertEqual(source['download_url'], f'http://testserver/api/pdfs/{self.own.pk}/download/')
-        args = self.generate.call_args.kwargs
-        self.assertEqual(args['model'], MODEL)
-        part, question = args['contents']
-        self.assertEqual((part.inline_data.mime_type, part.inline_data.data), ('application/pdf', self.pdf_bytes))
-        self.assertEqual(question, 'Explain an orbit.')
-        self.assertEqual(args['config'].max_output_tokens, settings.ASSISTANT_OUTPUT_TOKENS)
-        options = self.sdk.call_args.kwargs['http_options']
-        self.assertEqual((options.timeout, options.retry_options.attempts), (settings.ASSISTANT_TIMEOUT_MS, 1))
+        self.post.assert_awaited_once()
+        self.assertEqual(self.post.call_args.args, (service.ENDPOINT,))
+        payload = self.post.call_args.kwargs['json']
+        self.assertEqual(payload['model'], MODEL)
+        self.assertFalse(payload['include_reasoning'])
+        self.assertEqual(payload['max_completion_tokens'], settings.ASSISTANT_OUTPUT_TOKENS)
+        self.assertEqual(payload['messages'][0], {'role':'system', 'content':service.SYSTEM_INSTRUCTION})
+        self.assertEqual(len(payload['messages']), 2)
+        self.assertEqual(json.loads(payload['messages'][1]['content']),
+                         {'lesson':'Professor-corrected orbit definition.', 'question':'Explain an orbit.'})
+        self.assertNotIn('Private', json.dumps(payload))
+        self.assertNotIn('%PDF', json.dumps(payload))
 
     def test_unavailable_documents_indistinguishable_before_file_or_provider(self):
         with patch.object(self.own.file.storage, 'open') as file_open:
@@ -98,7 +164,7 @@ class StudyAssistantTests(APITestCase):
                 self.assertEqual(result.status_code, 404)
                 self.assertEqual(result.json(), missing.json())
             file_open.assert_not_called()
-            self.sdk.assert_not_called()
+            self.post.assert_not_called()
 
     def test_roles_denied_before_file_or_provider(self):
         with patch.object(self.own.file.storage, 'open') as file_open:
@@ -107,40 +173,29 @@ class StudyAssistantTests(APITestCase):
                     self.client.force_authenticate(user)
                     self.assertEqual(self.ask().status_code, 403)
             file_open.assert_not_called()
-            self.sdk.assert_not_called()
+            self.post.assert_not_called()
 
     def test_blank_and_long_questions(self):
         with patch.object(self.own.file.storage, 'open') as file_open:
             for question in ('   ', 'x' * (settings.ASSISTANT_QUESTION_CHARS + 1)):
                 self.assertEqual(self.ask(question=question).status_code, 400)
             file_open.assert_not_called()
-            self.sdk.assert_not_called()
+            self.post.assert_not_called()
 
     def test_missing_file(self):
         PdfDocument.objects.filter(pk=self.own.pk).update(file='pdfs/missing.pdf')
         self.assertEqual(self.ask().status_code, 503)
-        self.sdk.assert_not_called()
+        self.post.assert_not_called()
 
     def test_invalid_file(self):
         self.own.file.save('broken.pdf', ContentFile(b'%PDF-1.4 truncated'))
         self.assertEqual(self.ask().status_code, 422)
-        self.sdk.assert_not_called()
+        self.post.assert_not_called()
 
     @override_settings(ASSISTANT_PDF_BYTES=128)
     def test_oversize_file(self):
         self.assertEqual(self.ask().status_code, 413)
-        self.sdk.assert_not_called()
-
-    @override_settings(ASSISTANT_REQUESTS_PER_MINUTE=10)
-    def test_provider_errors_are_sanitized(self):
-        for error, status in [(TimeoutError('private'), 504), (RuntimeError('private'), 502),
-                              (APIError(429, {'message': 'private'}), 503),
-                              (APIError(400, {'message': 'private'}), 422)]:
-            with self.subTest(status=status):
-                self.generate.side_effect = error
-                response = self.ask()
-                self.assertEqual(response.status_code, status)
-                self.assertNotIn('private', str(response.json()))
+        self.post.assert_not_called()
 
     @override_settings(ASSISTANT_REQUESTS_PER_MINUTE=1)
     def test_throttled_before_file_or_provider(self):
@@ -148,7 +203,7 @@ class StudyAssistantTests(APITestCase):
         with patch.object(self.own.file.storage, 'open') as file_open:
             self.assertEqual(self.ask().status_code, 429)
             file_open.assert_not_called()
-        self.generate.assert_called_once()
+        self.post.assert_called_once()
 
     def test_pdf_list_and_download_share_access_policy(self):
         listing = self.client.get('/api/pdfs/').json()
@@ -157,4 +212,4 @@ class StudyAssistantTests(APITestCase):
         self.assertEqual(allowed.status_code, 200)
         self.assertEqual(b''.join(allowed.streaming_content), self.pdf_bytes)
         self.assertEqual(self.client.get(f'/api/pdfs/{self.other.pk}/download/').status_code, 404)
-        self.sdk.assert_not_called()
+        self.post.assert_not_called()

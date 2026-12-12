@@ -21,12 +21,23 @@ class CourseMeetingSerializer(serializers.ModelSerializer):
 
 
 class CourseSerializer(serializers.ModelSerializer):
+    assigned_professor_name = serializers.CharField(source='assigned_professor.user.username', read_only=True, default=None)
     session_count = serializers.SerializerMethodField()
     meetings = CourseMeetingSerializer(many=True, read_only=True)
 
     class Meta:
         model = Course
         fields = '__all__'
+
+    def validate_assigned_professor(self, value):
+        if value is not None:
+            # Course writes run in a transaction. Keep approval and activity
+            # stable from the eligibility check through assignment.
+            criteria = Course._meta.get_field('assigned_professor').get_limit_choices_to()
+            eligible = type(value).objects.filter(pk=value.pk, **criteria).select_related('user')
+            if not list(eligible.select_for_update(of=('self', 'user'))):
+                raise serializers.ValidationError('Select an active, approved professor.')
+        return value
 
     def get_session_count(self, obj):
         return obj.sessions.count()

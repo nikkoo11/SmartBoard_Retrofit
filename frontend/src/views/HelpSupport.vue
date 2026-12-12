@@ -2,6 +2,7 @@
 import { ref } from 'vue'
 
 const faqs = ref([
+  { q: 'How does the AI Study Assistant use my lessons?', a: 'Select an available lesson PDF, then ask a question or request a summary, simple explanation, quiz, or reviewer. Groq receives the extracted lesson text and your question, not the PDF or its images. Each request is independent. Check answers against the linked PDF. Switching lessons or leaving the page clears the conversation.' },
   { q: 'Why does Whiteboard Capture say "Not connected"?', a: 'ESP32-CAM hardware is not connected in this version. Use the manual image upload to add board captures.' },
   { q: 'Why is the extracted text empty?', a: 'Select a capture in the Whiteboard Capture view, choose an OCR engine (Tesseract or Gemini), and click Run OCR. You can also type or edit text manually.' },
   { q: 'How do I create a PDF?', a: 'Go to the Whiteboard Capture view, select a session, upload captures, run OCR on them, save the text, then click Finalize Session. Alternatively use Generate PDF from the PDF Archive page.' },
@@ -66,8 +67,8 @@ function toggle(i) { openFaq.value = openFaq.value === i ? null : i }
         </li>
         <li style="display:flex; align-items:baseline; gap:.75rem; font-size:.875rem;">
           <span style="flex-shrink:0; width:1.25rem; color:var(--muted); text-align:right; font-size:.75rem; font-weight:600;">9</span>
-          <span>AI Assistant answers using RAG on lesson notes</span>
-          <span class="badge badge-draft" style="margin-left:auto; flex-shrink:0;">Planned</span>
+          <span>Students can ask Groq questions about a selected lesson PDF</span>
+          <span class="badge badge-finalized" style="margin-left:auto; flex-shrink:0;">Student feature</span>
         </li>
       </ol>
     </div>

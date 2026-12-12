@@ -20,6 +20,13 @@ const showModal  = ref(false)
 const modalMode  = ref('add')
 const form       = ref({ id: null, code: '', name: '', section: '', schedule: '' })
 const formError  = ref('')
+const professors = ref([])
+const candidateError = ref('')
+async function loadCandidates() {
+  candidateError.value = ''
+  try { professors.value = await api.assignmentCandidates() }
+  catch { candidateError.value = 'Professor choices are unavailable.' }
+}
 
 function toggleDay(d) {
   const idx = selectedDays.value.indexOf(d)
@@ -52,12 +59,19 @@ function openAdd() {
   modalMode.value = 'add'; form.value = { id: null, code: '', name: '', section: '', schedule: '' }
   selectedDays.value = []; startTime.value = ''; endTime.value = ''; oldSchedule.value = ''
   formError.value = ''; showModal.value = true
+  form.value.assigned_professor = null
+  loadCandidates()
 }
 
 function openEdit(c) {
   modalMode.value = 'edit'
   form.value = { id: c.id, code: c.code||'', name: c.name||'', section: c.section||'', schedule: c.schedule||'' }
   parseSchedule(c.schedule||''); formError.value = ''; showModal.value = true
+  form.value.initialScheduleControls = JSON.stringify([selectedDays.value, startTime.value, endTime.value])
+  form.value.assigned_professor = c.assigned_professor
+  form.value.originalProfessor = c.assigned_professor
+  form.value.originalName = c.assigned_professor_name
+  loadCandidates()
 }
 
 function closeModal() { showModal.value = false }
@@ -78,8 +92,13 @@ async function saveCourse() {
     let scheduleToSend = selectedDays.value.length > 0 ? selectedDays.value.join('/') + ' ' + startTime.value + ' - ' + endTime.value : ''
     const payload = { code: form.value.code.trim(), name: form.value.name.trim(), section: form.value.section?.trim()||'', schedule: scheduleToSend }
     if (modalMode.value === 'add') {
+      payload.assigned_professor = form.value.assigned_professor
       await api.createCourse(payload)
     } else {
+      if (JSON.stringify([selectedDays.value, startTime.value, endTime.value]) === form.value.initialScheduleControls) {
+        delete payload.schedule
+      }
+      if (form.value.assigned_professor !== form.value.originalProfessor) payload.assigned_professor = form.value.assigned_professor
       await api.updateCourse(form.value.id, payload)
     }
     closeModal(); await fetchCourses()
@@ -137,6 +156,7 @@ onMounted(fetchCourses)
               <th>Code</th>
               <th>Name</th>
               <th>Section</th>
+              <th v-if="isAdmin">Managing professor</th>
               <th>Schedule</th>
               <th v-if="isAdmin" style="text-align:right;">Actions</th>
             </tr>
@@ -149,6 +169,7 @@ onMounted(fetchCourses)
                 <span v-if="c.name && c.name.startsWith('[Sample]')" style="margin-left:.4rem;" class="badge badge-processing">Sample</span>
               </td>
               <td style="color:var(--muted);">{{ c.section || '—' }}</td>
+              <td v-if="isAdmin">{{ c.assigned_professor_name || 'Unassigned' }}</td>
               <td style="color:var(--muted);">{{ c.schedule || '—' }}</td>
               <td v-if="isAdmin" style="text-align:right;">
                 <div style="display:inline-flex; align-items:center; gap:.25rem;">
@@ -200,6 +221,16 @@ onMounted(fetchCourses)
             <div v-if="oldSchedule" style="font-size:.75rem; color:var(--muted); margin-top:.375rem;">Current: {{ oldSchedule }}</div>
           </div>
           <div v-if="formError" class="alert alert-error" style="margin-bottom:0;">{{ formError }}</div>
+          <div>
+            <label for="assigned-professor">Managing professor</label>
+            <select id="assigned-professor" v-model="form.assigned_professor" :disabled="!!candidateError">
+              <option :value="null">Unassigned</option>
+              <option v-if="form.originalProfessor && !professors.some(p => p.id === form.originalProfessor)"
+                disabled :value="form.originalProfessor">{{ form.originalName }}</option>
+              <option v-for="p in professors" :key="p.id" :value="p.id">{{ p.username }}</option>
+            </select>
+            <p v-if="candidateError" role="alert">{{ candidateError }} <button class="btn btn-secondary" @click="loadCandidates">Retry</button></p>
+          </div>
         </div>
         <div class="modal-footer">
           <button class="btn btn-secondary" @click="closeModal">Cancel</button>

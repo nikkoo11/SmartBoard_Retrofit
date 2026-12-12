@@ -24,7 +24,10 @@ def _assistant_limit(name, default, maximum):
 
 ASSISTANT_QUESTION_CHARS = _assistant_limit('ASSISTANT_QUESTION_CHARS', 1500, 4000)
 ASSISTANT_PDF_BYTES = _assistant_limit('ASSISTANT_PDF_BYTES', 8 * 1024**2, 12 * 1024**2)
-ASSISTANT_OUTPUT_TOKENS = _assistant_limit('ASSISTANT_OUTPUT_TOKENS', 1024, 4096)
+# Shared budget for GPT-OSS reasoning and final answer tokens.
+ASSISTANT_OUTPUT_TOKENS = _assistant_limit('ASSISTANT_OUTPUT_TOKENS', 4096, 4096)
+GROQ_API_KEY = os.environ.get('GROQ_API_KEY', '').strip()
+GROQ_MODEL = os.environ.get('GROQ_MODEL', 'openai/gpt-oss-120b').strip()
 ASSISTANT_TIMEOUT_MS = _assistant_limit('ASSISTANT_TIMEOUT_MS', 30000, 60000)
 ASSISTANT_REQUESTS_PER_MINUTE = _assistant_limit('ASSISTANT_REQUESTS_PER_MINUTE', 5, 30)
 

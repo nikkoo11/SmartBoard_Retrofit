@@ -9,6 +9,9 @@ class CourseMeetingInline(admin.TabularInline):
 
 @admin.register(Course)
 class CourseAdmin(admin.ModelAdmin):
+    def get_readonly_fields(self, request, obj=None):
+        return () if request.user.is_superuser else ('assigned_professor',)
+
     list_display = ('code', 'name', 'section')
     inlines = [CourseMeetingInline]
 
