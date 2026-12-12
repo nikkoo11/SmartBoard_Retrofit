@@ -94,6 +94,19 @@ class ClassManagementTests(APITestCase):
         self.assertEqual(self.client.get(self.class_url + 'students/').status_code, 404)
         self.assertEqual(self.client.post(url, code_payload(new.data['id']), format='json').status_code, 404)
 
+    def test_shared_student_visible_once_per_assigned_class(self):
+        for course in (self.course, self.foreign):
+            self.student.student_profile.enrollments.create(course=course)
+        for teacher, course in ((self.first, self.course), (self.other, self.foreign)):
+            self.client.force_authenticate(teacher.user)
+            classes = self.client.get('/api/my-classes/').data
+            self.assertEqual([(row['id'], row['student_count']) for row in classes], [(course.pk, 1)])
+            self.assertEqual(self.client.get(f'/api/my-classes/{course.pk}/students/').data,
+                             [{'username': 'student', 'student_id': 'S1'}])
+        self.client.force_authenticate(self.student)
+        rows = self.client.get('/api/auth/me/').data['enrollments']
+        self.assertEqual([row['assigned_professor']['id'] for row in rows], [self.first.pk, self.other.pk])
+
     def test_duplicate_code_retry_and_atomic_rollback(self):
         self.client.force_authenticate(self.first.user)
         current = SectionEnrollmentCode.objects.create(course=self.course, teacher=self.first.user, max_uses=3)

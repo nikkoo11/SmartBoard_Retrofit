@@ -119,7 +119,8 @@ class StudyAssistantTests(APITestCase):
             pdf = PdfDocument.objects.create(session=session, file=ContentFile(cls.pdf_bytes, name='lesson.pdf'))
             if code == 'PHY':
                 cls.own = pdf
-                StudentProfile.objects.create(user=cls.student, student_id='S', course=course)
+                profile = StudentProfile.objects.create(user=cls.student, student_id='S')
+                profile.enrollments.create(course=course)
             else:
                 cls.other = pdf
 
@@ -153,6 +154,28 @@ class StudyAssistantTests(APITestCase):
                          {'lesson':'Professor-corrected orbit definition.', 'question':'Explain an orbit.'})
         self.assertNotIn('Private', json.dumps(payload))
         self.assertNotIn('%PDF', json.dumps(payload))
+
+    def test_second_membership_grants_pdf_and_assistant_access(self):
+        self.student.student_profile.enrollments.create(course=self.other.session.course)
+        source = self.own.session.course
+        third = Course.objects.create(code=source.code, name=source.name, year_level=source.year_level,
+                                      section=source.section)
+        lesson = LessonSession.objects.create(course=third, date='2026-12-10', owner=self.teacher)
+        denied = PdfDocument.objects.create(session=lesson, file='pdfs/not-readable.pdf')
+        ids = {row['id'] for row in self.client.get('/api/pdfs/').json()['results']}
+        self.assertEqual(ids, {self.own.pk, self.other.pk})
+        with patch.object(denied.file.storage, 'open') as storage:
+            self.assertEqual(self.ask(pdf_id=denied.pk).status_code, 404)
+            self.assertEqual(self.client.get(f'/api/pdfs/{denied.pk}/').status_code, 404)
+            self.assertEqual(self.client.get(f'/api/pdfs/{denied.pk}/download/').status_code, 404)
+            storage.assert_not_called()
+            self.post.assert_not_called()
+        for pdf in (self.own, self.other):
+            self.assertEqual(self.ask(pdf_id=pdf.pk).status_code, 200)
+            self.assertEqual(self.client.get(f'/api/pdfs/{pdf.pk}/').status_code, 200)
+            download = self.client.get(f'/api/pdfs/{pdf.pk}/download/')
+            self.assertEqual(download.status_code, 200)
+            self.assertEqual(b''.join(download.streaming_content), self.pdf_bytes)
 
     def test_unavailable_documents_indistinguishable_before_file_or_provider(self):
         with patch.object(self.own.file.storage, 'open') as file_open:

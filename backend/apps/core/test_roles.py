@@ -178,7 +178,7 @@ class StudentPdfAccessTests(APITestCase):
         cls.student_a = User.objects.create_user('student_a', password='pw-test-123')
         StudentProfile.objects.create(
             user=cls.student_a, student_id='SA-001',
-            year_level='1st Year', section='X', course=cls.course_a)
+            year_level='1st Year', section='X', course=cls.course_a).enrollments.create(course=cls.course_a)
         cls.s1_a = LessonSession.objects.create(
             course=cls.course_a, title='Cohort A lesson', date='2026-11-02', owner=cls.t1)
         cls.pdf_a = PdfDocument.objects.create(
@@ -190,7 +190,7 @@ class StudentPdfAccessTests(APITestCase):
         cls.student_b = User.objects.create_user('student_b', password='pw-test-123')
         StudentProfile.objects.create(
             user=cls.student_b, student_id='SB-001',
-            year_level='2nd Year', section='Y', course=cls.course_b)
+            year_level='2nd Year', section='Y', course=cls.course_b).enrollments.create(course=cls.course_b)
         cls.s1_b = LessonSession.objects.create(
             course=cls.course_b, title='Cohort B lesson', date='2026-11-03', owner=cls.t1)
         cls.pdf_b = PdfDocument.objects.create(
@@ -262,7 +262,7 @@ class StudentCourseIsolationTests(APITestCase):
         cls.student_dsp = User.objects.create_user('student_dsp', password='pw-test-123')
         StudentProfile.objects.create(
             user=cls.student_dsp, student_id='SDSP-001',
-            year_level='1st Year', section='X', course=cls.course_dsp)
+            year_level='1st Year', section='X', course=cls.course_dsp).enrollments.create(course=cls.course_dsp)
         cls.s_dsp = LessonSession.objects.create(
             course=cls.course_dsp, title='DSP lesson', date='2026-11-02', owner=cls.t1)
         cls.pdf_dsp = PdfDocument.objects.create(
@@ -272,7 +272,7 @@ class StudentCourseIsolationTests(APITestCase):
         cls.student_math = User.objects.create_user('student_math', password='pw-test-123')
         StudentProfile.objects.create(
             user=cls.student_math, student_id='SMATH-001',
-            year_level='1st Year', section='X', course=cls.course_math)
+            year_level='1st Year', section='X', course=cls.course_math).enrollments.create(course=cls.course_math)
         cls.s_math = LessonSession.objects.create(
             course=cls.course_math, title='Math lesson', date='2026-11-03', owner=cls.t1)
         cls.pdf_math = PdfDocument.objects.create(
@@ -283,6 +283,17 @@ class StudentCourseIsolationTests(APITestCase):
         StudentProfile.objects.create(
             user=cls.student_legacy, student_id='SLEG-001',
             year_level='1st Year', section='X', course=None)
+
+    def test_membership_does_not_grant_teacher_actions(self):
+        self.client.force_authenticate(self.student_dsp)
+        capture = Capture.objects.create(session=self.s_dsp, image='captures/unused.jpg')
+        response = self.client.post('/api/captures/', {'session': self.s_dsp.pk, 'image': tiny_png()},
+                                    format='multipart')
+        self.assertEqual(response.status_code, 403)
+        for url in (f'/api/captures/{capture.pk}/ocr/',
+                    f'/api/sessions/{self.s_dsp.pk}/generate-pdf/'):
+            with self.subTest(url=url):
+                self.assertIn(self.client.post(url).status_code, (403, 404))
 
     def test_student_sees_only_enrolled_course_pdfs(self):
         self.client.force_authenticate(self.student_dsp)
@@ -351,9 +362,10 @@ class LegacyStudentEnrollmentTests(APITestCase):
                                     format='json')
         self.assertEqual(response.status_code, 200)
         student.refresh_from_db()
-        self.assertEqual(student.student_profile.course_id, self.course_dsp.id)
-        self.assertEqual(student.student_profile.year_level, self.course_dsp.year_level)
-        self.assertEqual(student.student_profile.section, self.course_dsp.section)
+        self.assertTrue(student.student_profile.enrollments.filter(course=self.course_dsp).exists())
+        self.assertIsNone(student.student_profile.course_id)
+        self.assertEqual(student.student_profile.year_level, '')
+        self.assertEqual(student.student_profile.section, '')
         self.code_dsp.refresh_from_db()
         self.assertEqual(self.code_dsp.use_count, 1)
 
@@ -368,25 +380,27 @@ class LegacyStudentEnrollmentTests(APITestCase):
                                     format='json')
         self.assertEqual(response.status_code, 200)
         student.refresh_from_db()
-        self.assertEqual(student.student_profile.course_id, self.course_dsp.id)
-        self.assertEqual(student.student_profile.year_level, self.course_dsp.year_level)
-        self.assertEqual(student.student_profile.section, self.course_dsp.section)
+        self.assertTrue(student.student_profile.enrollments.filter(course=self.course_dsp).exists())
+        self.assertIsNone(student.student_profile.course_id)
+        self.assertEqual(student.student_profile.year_level, '99th Year')
+        self.assertEqual(student.student_profile.section, 'Z')
 
-    def test_student_with_assigned_course_cannot_enroll_another(self):
+    def test_student_with_assigned_course_can_enroll_another(self):
         student = User.objects.create_user('student_leg3', password='pw-test-123')
         StudentProfile.objects.create(
             user=student, student_id='SL3-001',
-            year_level='1st Year', section='X', course=self.course_dsp)
+            year_level='1st Year', section='X', course=self.course_dsp).enrollments.create(course=self.course_dsp)
         self.client.force_authenticate(student)
         # Try to enroll in MATH using math code
         response = self.client.post('/api/student/join-section/', {'code': self.code_math.code},
                                     format='json')
-        self.assertEqual(response.status_code, 400)
+        self.assertEqual(response.status_code, 200)
         student.refresh_from_db()
         self.assertEqual(student.student_profile.course_id, self.course_dsp.id)
-        # use_count should NOT be incremented for rejected attempt
+        self.assertEqual(set(student.student_profile.enrollments.values_list('course_id', flat=True)),
+                         {self.course_dsp.pk, self.course_math.pk})
         self.code_math.refresh_from_db()
-        self.assertEqual(self.code_math.use_count, 0)
+        self.assertEqual(self.code_math.use_count, 1)
 
     def test_failed_enrollment_does_not_increment_use_count(self):
         student = User.objects.create_user('student_leg4', password='pw-test-123')
@@ -414,7 +428,7 @@ class CourseDeletionTests(APITestCase):
                                            year_level='1st Year', section='X')
         StudentProfile.objects.create(
             user=cls.student, student_id='SDEL-001',
-            year_level='1st Year', section='X', course=cls.course)
+            year_level='1st Year', section='X', course=cls.course).enrollments.create(course=cls.course)
 
     def test_course_delete_sets_student_course_null(self):
         self.client.force_authenticate(self.student)
@@ -449,7 +463,7 @@ class StudentPdfAccessTestsUpdated(APITestCase):
         cls.student_a = User.objects.create_user('student_a2', password='pw-test-123')
         StudentProfile.objects.create(
             user=cls.student_a, student_id='SA2-001',
-            year_level='1st Year', section='X', course=cls.course_a)
+            year_level='1st Year', section='X', course=cls.course_a).enrollments.create(course=cls.course_a)
         cls.s1_a = LessonSession.objects.create(
             course=cls.course_a, title='Course A lesson', date='2026-11-02', owner=cls.t1)
         cls.pdf_a = PdfDocument.objects.create(
@@ -458,7 +472,7 @@ class StudentPdfAccessTestsUpdated(APITestCase):
         cls.student_b = User.objects.create_user('student_b2', password='pw-test-123')
         StudentProfile.objects.create(
             user=cls.student_b, student_id='SB2-001',
-            year_level='1st Year', section='X', course=cls.course_b)
+            year_level='1st Year', section='X', course=cls.course_b).enrollments.create(course=cls.course_b)
         cls.s1_b = LessonSession.objects.create(
             course=cls.course_b, title='Course B lesson', date='2026-11-03', owner=cls.t1)
         cls.pdf_b = PdfDocument.objects.create(
@@ -493,7 +507,7 @@ class PdfDownloadTestsUpdated(APITestCase):
         cls.student_a = User.objects.create_user('student_dl', password='pw-test-123')
         StudentProfile.objects.create(
             user=cls.student_a, student_id='SDL-001',
-            year_level='1st Year', section='X', course=cls.course_dsp)
+            year_level='1st Year', section='X', course=cls.course_dsp).enrollments.create(course=cls.course_dsp)
         cls.s1 = LessonSession.objects.create(
             course=cls.course_dsp, title='DL lesson', date='2026-11-02', owner=cls.t1)
         cls.pdf = PdfDocument.objects.create(
@@ -546,7 +560,7 @@ class PdfDownloadTestsUpdated(APITestCase):
         cls.student_a = User.objects.create_user('student_d', password='pw-test-123')
         StudentProfile.objects.create(
             user=cls.student_a, student_id='SD-001',
-            year_level='1st Year', section='X', course=cls.course)
+            year_level='1st Year', section='X', course=cls.course).enrollments.create(course=cls.course)
         cls.s1 = LessonSession.objects.create(
             course=cls.course, title='Cohort lesson', date='2026-11-02', owner=cls.t1)
         cls.pdf = PdfDocument.objects.create(
@@ -604,7 +618,7 @@ class PdfDownloadTestsUpdated(APITestCase):
         student_b = User.objects.create_user('student_e', password='pw-test-123')
         StudentProfile.objects.create(
             user=student_b, student_id='SE-001',
-            year_level='2nd Year', section='Y', course=self.t2_course)
+            year_level='2nd Year', section='Y', course=self.t2_course).enrollments.create(course=self.t2_course)
         self.client.force_authenticate(student_b)
         response = self.client.get(f'/api/pdfs/{self.pdf.id}/download/')
         self.assertEqual(response.status_code, 404)

@@ -104,14 +104,14 @@ class StudentEnrollmentTests(TestCase):
         client.post('/api/student/join-section/', {'code': self.code.code},
                     format='json')
         self.student_profile.refresh_from_db()
-        self.assertEqual(self.student_profile.year_level, '2nd Year')
+        self.assertEqual(self.student_profile.year_level, '')
 
     def test_correct_section_assignment(self):
         client = self._auth_student()
         client.post('/api/student/join-section/', {'code': self.code.code},
                     format='json')
         self.student_profile.refresh_from_db()
-        self.assertEqual(self.student_profile.section, 'A')
+        self.assertEqual(self.student_profile.section, '')
 
     def test_enrollment_code_use_count_increments(self):
         client = self._auth_student()
@@ -153,7 +153,7 @@ class StudentEnrollmentTests(TestCase):
                                {'code': self.code.code}, format='json')
         self.assertEqual(response.status_code, 400)
 
-    def test_already_enrolled_student_rejected(self):
+    def test_two_classes_persist(self):
         client = self._auth_student()
         client.post('/api/student/join-section/', {'code': self.code.code},
                     format='json')
@@ -165,7 +165,10 @@ class StudentEnrollmentTests(TestCase):
             course=course2, teacher=self.teacher, max_uses=5)
         response = client.post('/api/student/join-section/',
                                {'code': code2.code}, format='json')
-        self.assertEqual(response.status_code, 400)
+        self.assertEqual(response.status_code, 200)
+        profile = client.get('/api/auth/me/').data
+        self.assertIsNone(profile['enrollment'])
+        self.assertEqual([row['id'] for row in profile['enrollments']], [self.course.pk, course2.pk])
 
     def test_non_student_roles_rejected(self):
         # Teacher cannot enroll
@@ -199,8 +202,8 @@ class StudentEnrollmentTests(TestCase):
         # Academic fields should come from Course, not client
         self.student_profile.refresh_from_db()
         self.assertEqual(self.student_profile.program, '')
-        self.assertEqual(self.student_profile.year_level, '2nd Year')
-        self.assertEqual(self.student_profile.section, 'A')
+        self.assertEqual(self.student_profile.year_level, '')
+        self.assertEqual(self.student_profile.section, '')
 
     def test_failed_enrollment_does_not_increment_use_count(self):
         self.code.use_count = 0
@@ -355,3 +358,27 @@ class StudentEnrollmentConcurrencyTests(TransactionTestCase):
                          'use_count must equal max_uses after one success')
         self.assertEqual(results.count(200), 1)
         self.assertEqual(results.count(400), 1)
+
+    def test_same_student_races(self):
+        from concurrent.futures import ThreadPoolExecutor
+        course = Course.objects.create(code=self.course.code, name=self.course.name)
+        other = SectionEnrollmentCode.objects.create(course=course, teacher=self.teacher, max_uses=3)
+        alternative = SectionEnrollmentCode.objects.create(course=self.course, teacher=self.teacher, max_uses=3)
+        barrier = threading.Barrier(4, timeout=10)
+
+        def join(code):
+            try:
+                client = APIClient()
+                client.force_authenticate(self.students[0])
+                barrier.wait()
+                return client.post('/api/student/join-section/', {'code': code.code}).status_code
+            finally:
+                connections.close_all()
+
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            self.assertEqual(list(pool.map(join, [self.code, self.code, alternative, other])), [200] * 4)
+        self.assertEqual(set(self.students[0].student_profile.enrollments.values_list('course_id', flat=True)),
+                         {self.course.pk, course.pk})
+        for code in (self.code, alternative, other):
+            code.refresh_from_db()
+        self.assertEqual((self.code.use_count + alternative.use_count, other.use_count), (1, 1))

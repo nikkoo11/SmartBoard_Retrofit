@@ -1723,8 +1723,6 @@ def student_join_section(request):
         return Response({'detail': 'Enrollment code is required.'},
                         status=status.HTTP_400_BAD_REQUEST)
 
-    User = __import__('django.contrib.auth', fromlist=['get_user_model']).get_user_model()
-
     try:
         with transaction.atomic():
             # Use the same course-first order as code rotation. Re-read the
@@ -1746,20 +1744,11 @@ def student_join_section(request):
                 return Response({'detail': 'Student profile not found.'},
                                 status=status.HTTP_400_BAD_REQUEST)
 
-            # Student with an assigned course cannot enroll in a different course.
-            if student_profile.course_id is not None:
-                return Response({'detail': 'Student is already enrolled in a course.'},
-                                status=status.HTTP_400_BAD_REQUEST)
+            _, created = student_profile.enrollments.get_or_create(course=course)
+            if not created:
+                return Response({'detail': 'Already enrolled in this section.', 'course_id': course.pk})
 
-            # Assign academic fields and course from Course (source of truth).
-            # Program is intentionally left empty: Course.code is a subject
-            # code, not a degree program.
-            student_profile.course = course
-            student_profile.year_level = course.year_level
-            student_profile.section = course.section
-            student_profile.save()
-
-            # Increment use count atomically.
+            # Increment only for a newly inserted membership.
             enrollment_code.use_count = F('use_count') + 1
             enrollment_code.save(update_fields=['use_count', 'updated_at'])
 
@@ -1771,8 +1760,8 @@ def student_join_section(request):
                     'section': course.section,
                 },
                 'program': student_profile.program,
-                'year_level': student_profile.year_level,
-                'section': student_profile.section,
+                'year_level': course.year_level,
+                'section': course.section,
             }, status=status.HTTP_200_OK)
 
     except (SectionEnrollmentCode.DoesNotExist, Course.DoesNotExist):
@@ -1802,12 +1791,21 @@ def auth_me(request):
         'is_authenticated': True,
     }
     if data['role'] == 'student':
-        profile = StudentProfile.objects.select_related('course').get(user=user)
-        course = profile.course
-        data['enrollment'] = {
-            'id': course.pk, 'code': course.code, 'name': course.name,
-            'year_level': profile.year_level, 'section': profile.section,
-        } if course else None
+        courses = Course.objects.filter(student_enrollments__student__user=user).select_related(
+            'assigned_professor__user').order_by('pk')
+        enrollments = []
+        for course in courses:
+            professor = course.assigned_professor
+            enrollments.append({
+                'id': course.pk, 'code': course.code, 'name': course.name,
+                'year_level': course.year_level, 'section': course.section,
+                'assigned_professor': {'id': professor.pk, 'username': professor.user.username}
+                if professor else None,
+            })
+        data['enrollments'] = enrollments
+        # Compatibility only when there is exactly one unambiguous class.
+        data['enrollment'] = ({k: v for k, v in enrollments[0].items() if k != 'assigned_professor'}
+                              if len(enrollments) == 1 else None)
     return Response(data)
 
 

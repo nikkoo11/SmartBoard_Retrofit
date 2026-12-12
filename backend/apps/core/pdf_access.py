@@ -11,7 +11,5 @@ def visible_pdfs(user):
         return qs
     profile = getattr(user, 'student_profile', None)
     if profile:
-        if profile.course_id is None:
-            return qs.none()
-        return qs.filter(session__course_id=profile.course_id)
+        return qs.filter(session__course__student_enrollments__student=profile)
     return qs.filter(session__owner=user)

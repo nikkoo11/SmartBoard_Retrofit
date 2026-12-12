@@ -44,7 +44,7 @@ def my_classes(request):
     # Keep the assignment stable across the count and code-prefetch queries.
     ids = list(assigned_classes(request.user).order_by('pk').select_for_update(of=('self',)).values_list('pk', flat=True))
     codes = SectionEnrollmentCode.objects.filter(is_active=True).order_by('-pk')
-    classes = Course.objects.filter(pk__in=ids).annotate(student_count=Count('enrolled_students')).prefetch_related(
+    classes = Course.objects.filter(pk__in=ids).annotate(student_count=Count('student_enrollments')).prefetch_related(
         Prefetch('enrollment_codes', queryset=codes, to_attr='active_codes')).order_by('code', 'section', 'pk')
     return Response([{
         'id': course.pk, 'code': course.code, 'name': course.name, 'section': course.section,
@@ -58,7 +58,7 @@ def my_classes(request):
 @transaction.atomic
 def class_students(request, pk):
     course = get_object_or_404(assigned_classes(request.user).select_for_update(of=('self',)), pk=pk)
-    students = StudentProfile.objects.filter(course=course).order_by('user__username')
+    students = StudentProfile.objects.filter(enrollments__course=course).order_by('user__username')
     return Response([{'username': name, 'student_id': student_id}
                      for name, student_id in students.values_list('user__username', 'student_id')])
 
