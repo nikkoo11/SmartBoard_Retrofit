@@ -35,8 +35,10 @@ for (const [role, status, path] of [
 ]) {
   test('single password submission redirects to ' + path, async () => {
     const { form, calls, destinations } = harness({ role, teacher_approval_status: status })
+    const identifier = role === 'student' ? 'student@example.test' : 'example'
+    form.username.value = identifier
     await Promise.all([form.handleSubmit(), form.handleSubmit()])
-    assert.deepEqual(calls, [['example', 'test password']])
+    assert.deepEqual(calls, [[identifier, 'test password']])
     assert.deepEqual(destinations, [path])
   })
 }
@@ -60,4 +62,6 @@ test('unified form exposes only supported actions', () => {
   assert.match(html, /:type="showPassword \? 'text' : 'password'"/)
   assert.match(html, /to="\/register"/)
   assert.match(html, /autocomplete="username"/)
+  assert.match(html, /for="username"[^>]*>Username or email<\/label>/)
+  assert.match(html, /placeholder="Enter your username or email"/)
 })

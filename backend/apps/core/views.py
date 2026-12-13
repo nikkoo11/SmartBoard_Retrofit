@@ -19,7 +19,10 @@ from django_filters.rest_framework import DjangoFilterBackend
 from django.core.files.base import ContentFile
 from django.conf import settings
 from django.utils import timezone
-from django.contrib.auth import authenticate, login as django_login, logout as django_logout
+from django.contrib.auth import (
+    authenticate, check_password_with_timing_attack_mitigation, get_user_model,
+    login as django_login, logout as django_logout,
+)
 from django.contrib.auth.password_validation import validate_password
 from django.core.exceptions import ValidationError as DjangoValidationError
 from django.contrib.auth.decorators import login_required
@@ -1490,7 +1493,7 @@ def _teacher_approval_status(user):
 @permission_classes([AllowAny])
 @throttle_classes([AnonRateThrottle])
 def auth_login(request):
-    """Authenticate a teacher and establish a Django session.
+    """Authenticate an account by username or registered email and start a session.
 
     Accepts ``username`` and ``password``. Returns a generic error for any
     invalid credential so callers cannot enumerate registered accounts.
@@ -1507,7 +1510,18 @@ def auth_login(request):
         return Response({'detail': 'Username and password are required.'},
                         status=status.HTTP_400_BAD_REQUEST)
 
-    user = authenticate(request, username=username, password=password)
+    # A single-table OR returns each account once, even when both fields match.
+    candidates = list(get_user_model().objects.filter(
+        Q(username=username) | Q(email__iexact=username)
+    ).values_list('pk', 'username')[:2])
+    user = None
+    if len(candidates) == 1:
+        account_id, canonical_username = candidates[0]
+        user = authenticate(request, username=canonical_username, password=password)
+        if user is not None and user.pk != account_id:
+            user = None
+    else:
+        check_password_with_timing_attack_mitigation(None, password)
     if user is None:
         # Generic message: do not reveal whether the username exists.
         return Response({'detail': 'Invalid credentials.'},

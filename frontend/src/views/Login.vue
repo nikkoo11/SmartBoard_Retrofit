@@ -12,7 +12,7 @@
 
       <form @submit.prevent="handleSubmit" class="login-form">
         <div class="field">
-          <label for="username" class="field-label">Username</label>
+          <label for="username" class="field-label">Username or email</label>
           <div class="field-input-wrapper">
             <span class="field-icon" aria-hidden="true">
               <User :size="18" />
@@ -26,7 +26,7 @@
               required
               class="field-input"
               :disabled="loading"
-              placeholder="Enter your username"
+              placeholder="Enter your username or email"
             />
           </div>
         </div>
