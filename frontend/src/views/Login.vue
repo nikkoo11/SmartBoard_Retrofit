@@ -71,6 +71,7 @@
           {{ loading ? 'Signing in…' : 'Sign in' }}
         </button>
       </form>
+      <GoogleAccess :disabled="loading" />
 
       <div class="login-note">
         <p>Don't have an account? <router-link to="/register">Register</router-link></p>
@@ -81,6 +82,7 @@
 
 <script setup>
 import { ref, computed } from 'vue'
+import GoogleAccess from '../components/GoogleAccess.vue'
 import { useRoute, useRouter } from 'vue-router'
 import { Monitor, User, Lock, Eye, EyeOff } from 'lucide-vue-next'
 import { useAuth } from '../composables/useAuth.js'

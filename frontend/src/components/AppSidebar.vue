@@ -11,6 +11,8 @@ import {
 } from 'lucide-vue-next'
 import { useAuth } from '../composables/useAuth.js'
 import { getSidebarMenu } from '../config/sidebarMenu.js'
+import { RouterLink } from 'vue-router'
+import { googleAvailable, checkGoogleAvailability } from '../composables/useGoogleAvailability.js'
 
 const props = defineProps({
   unreadCount: {
@@ -48,6 +50,7 @@ function dismissDrawer(event) {
   }
 }
 onMounted(() => {
+  checkGoogleAvailability()
   compactViewport.addEventListener('change', syncViewport)
   window.addEventListener('keydown', dismissDrawer)
 })
@@ -229,13 +232,15 @@ function onLogout() {
 
     <!-- Footer: User Profile & Separated Logout -->
     <div v-if="isAuthenticated" class="sb-footer">
-      <div class="sb-user" :title="collapsed ? `${displayName} (${roleLabel})` : undefined">
+      <component :is="googleAvailable ? RouterLink : 'div'" class="sb-user"
+        v-bind="googleAvailable ? { to: '/account', 'aria-label': 'Account settings', title: 'Account settings' } : { title: collapsed ? displayName : undefined }">
         <span class="sb-avatar" aria-hidden="true">{{ userInitial }}</span>
         <div v-show="!collapsed" class="sb-user-meta">
           <div class="sb-user-name">{{ displayName }}</div>
           <div v-if="roleLabel" class="sb-user-role">{{ roleLabel }}</div>
+          <span v-if="googleAvailable" class="sb-user-role">Account settings</span>
         </div>
-      </div>
+      </component>
 
       <div class="sb-logout-wrap">
         <button

@@ -8,6 +8,7 @@ from .views import (CourseViewSet, CourseMeetingViewSet, LessonSessionViewSet, C
                     notification_list, notification_unread_count, notification_mark_read, notification_mark_all_read,
                     csrf_token, device_info)
 from .teacher_admin import TeacherViewSet
+from . import google_oidc
 from .class_management import assignment_candidates, my_classes, class_students, change_code
 from .registration_admin import RegistrationCodeViewSet
 from .teacher_approval_admin import TeacherApprovalViewSet
@@ -23,6 +24,10 @@ router.register(r'registration-codes', RegistrationCodeViewSet, basename='regist
 router.register(r'teacher-approvals', TeacherApprovalViewSet, basename='teacher-approval')
 
 urlpatterns = [
+    path('auth/google/status/', google_oidc.status),
+    path('auth/google/start/', google_oidc.start),
+    path('auth/google/link/', google_oidc.link),
+    path('auth/google/callback/', google_oidc.callback),
     path('assignment-candidates/', assignment_candidates),
     path('my-classes/', my_classes),
     path('my-classes/<int:pk>/students/', class_students),

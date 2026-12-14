@@ -2,6 +2,29 @@
 from django.conf import settings
 from django.db import models
 
+
+class GoogleIdentity(models.Model):
+    user = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.CASCADE)
+    issuer = models.CharField(max_length=64)
+    subject = models.CharField(max_length=255)
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        constraints = [
+            models.UniqueConstraint(fields=['issuer', 'subject'], name='google_identity_subject'),
+            models.UniqueConstraint(fields=['user', 'issuer'], name='google_identity_user'),
+        ]
+
+
+class GoogleAuthTransaction(models.Model):
+    state_digest = models.CharField(primary_key=True, max_length=64)
+    session_digest = models.CharField(max_length=64)
+    purpose = models.CharField(max_length=8)
+    user = models.ForeignKey(settings.AUTH_USER_MODEL, null=True, on_delete=models.CASCADE)
+    nonce = models.CharField(max_length=96)
+    verifier = models.CharField(max_length=96)
+    expires_at = models.DateTimeField(db_index=True)
+
 class Course(models.Model):
     assigned_professor = models.ForeignKey(
         'TeacherProfile', null=True, blank=True, on_delete=models.SET_NULL,

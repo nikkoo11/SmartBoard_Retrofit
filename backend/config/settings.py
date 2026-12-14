@@ -187,10 +187,22 @@ AUTH_PASSWORD_VALIDATORS = [
     {'NAME': 'django.contrib.auth.password_validation.NumericPasswordValidator'},
 ]
 
+GOOGLE_AUTH_ENABLED = os.environ.get('GOOGLE_AUTH_ENABLED', '').lower() == 'true'
+GOOGLE_CLIENT_ID = os.environ.get('GOOGLE_CLIENT_ID', '')
+GOOGLE_CLIENT_SECRET = os.environ.get('GOOGLE_CLIENT_SECRET', '')
+GOOGLE_CALLBACK_URI = os.environ.get('GOOGLE_CALLBACK_URI', 'http://localhost:8000/api/auth/google/callback/')
+GOOGLE_FRONTEND_ORIGIN = os.environ.get('GOOGLE_FRONTEND_ORIGIN', 'http://localhost:5173')
+GOOGLE_TRANSACTION_SECONDS = os.environ.get('GOOGLE_TRANSACTION_SECONDS', '300')
+
 LOGGING = {
     'version': 1,
     'disable_existing_loggers': False,
+    'filters': {'omit_google_auth': {'()': 'config.oidc_logging.OmitGoogleAuth'}},
     'handlers': {
+        'logging_null': {'class': 'logging.NullHandler'},
+        'local_server_console': {
+            'class': 'logging.StreamHandler', 'filters': ['omit_google_auth'],
+        },
         'gemini_ocr_console': {
             'class': 'logging.StreamHandler',
             'level': 'INFO',
@@ -198,6 +210,8 @@ LOGGING = {
         },
     },
     'loggers': {
+        'django.server': {'handlers': ['local_server_console'], 'level': 'INFO', 'propagate': False},
+        'authlib': {'handlers': ['logging_null'], 'propagate': False},
         'smartboard.gemini_ocr': {
             'handlers': ['gemini_ocr_console'],
             'level': 'INFO',

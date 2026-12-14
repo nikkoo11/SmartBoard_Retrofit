@@ -1,6 +1,8 @@
 import { createRouter, createWebHistory } from 'vue-router'
 import Dashboard from '../views/Overview.vue'
 import Login from '../views/Login.vue'
+import Account from '../views/Account.vue'
+import { checkGoogleAvailability } from '../composables/useGoogleAvailability.js'
 import RegisterChoose from '../views/RegisterChoose.vue'
 import RegisterStudent from '../views/RegisterStudent.vue'
 import RegisterTeacher from '../views/RegisterTeacher.vue'
@@ -28,6 +30,7 @@ import { useAuth } from '../composables/useAuth.js'
 const routes = [
   { path: '/', redirect: '/dashboard' },
   { path: '/login', component: Login, meta: { public: true } },
+  { path: '/account', component: Account },
   { path: '/register', component: RegisterChoose, meta: { public: true } },
   { path: '/register/student', component: RegisterStudent, meta: { public: true } },
   { path: '/register/teacher', component: RegisterTeacher, meta: { public: true } },
@@ -92,6 +95,9 @@ router.beforeEach(async (to) => {
 
   // Public routes: no authentication required.
   if (PUBLIC_ROUTES.has(to.path)) {
+    if (isAuthenticated.value && to.path === '/login' && to.query.google === 'not_completed') {
+      return { path: '/account', query: { google: 'not_completed' }, replace: true }
+    }
     if (isAuthenticated.value && GUEST_ONLY_ROUTES.has(to.path)) {
       const redirect = to.path === '/login' ? to.query.redirect : null
       const target = isInternalRedirect(redirect) ? redirect : rolePath(role.value, teacherApprovalStatus.value)
@@ -105,6 +111,9 @@ router.beforeEach(async (to) => {
   }
 
   // Role guard: send users to their own role dashboard, block wrong-role access.
+  if (to.path === '/account' && !await checkGoogleAvailability()) {
+    return { path: rolePath(role.value, teacherApprovalStatus.value), replace: true }
+  }
   const allowedRoles = to.meta && to.meta.roles
   if (allowedRoles && !allowedRoles.includes(role.value)) {
     return rolePath(role.value, teacherApprovalStatus.value)

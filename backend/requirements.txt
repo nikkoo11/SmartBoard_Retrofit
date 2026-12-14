@@ -15,4 +15,5 @@ opencv-python-headless==5.0.0.93
 numpy==2.5.4
 pytesseract==0.3.13
 google-genai==2.33.0
+Authlib==1.9.11
 pypdf==7.3.1

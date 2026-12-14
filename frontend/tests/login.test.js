@@ -57,7 +57,7 @@ test('invalid credentials and connection errors have safe messages', async () =>
 
 test('unified form exposes only supported actions', () => {
   const html = descriptor.template.content
-  assert.doesNotMatch(html, /role-toggle|loginRole|Google|role="tab"/i)
+  assert.doesNotMatch(html, /role-toggle|loginRole|role="tab"/i)
   assert.match(html, /type="button"[^>]*@click="showPassword = !showPassword"/)
   assert.match(html, /:type="showPassword \? 'text' : 'password'"/)
   assert.match(html, /to="\/register"/)
