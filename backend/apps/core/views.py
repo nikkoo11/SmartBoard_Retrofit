@@ -51,6 +51,10 @@ from rest_framework.exceptions import PermissionDenied, ValidationError
 from .permissions import (IsAdminRole, IsAdminOrReadOnly, IsAdminOrTeacherRole,
                           OwnedQuerysetMixin, can_access_session, role_of, is_student)
 from .pdf_access import visible_pdfs
+from .class_management import assigned_classes
+from .permissions import is_admin
+from rest_framework.permissions import SAFE_METHODS
+from rest_framework.exceptions import NotFound
 
 logger = logging.getLogger(__name__)
 
@@ -193,14 +197,54 @@ class LessonSessionViewSet(OwnedQuerysetMixin, viewsets.ModelViewSet):
     permission_classes = [IsAuthenticated]
     owner_lookup = 'owner'
  
+    def check_permissions(self, request):
+        super().check_permissions(request)
+        if request.method not in SAFE_METHODS and not (
+            request.user.is_active and IsAdminOrTeacherRole().has_permission(request, self)
+        ):
+            raise PermissionDenied()
+
+    def get_serializer(self, *args, **kwargs):
+        serializer = super().get_serializer(*args, **kwargs)
+        if 'data' in kwargs and not is_admin(self.request.user):
+            allowed = assigned_classes(self.request.user)
+            if serializer.instance is not None:
+                allowed = allowed | Course.objects.filter(pk=serializer.instance.course_id)
+            serializer.fields['course'].queryset = allowed
+        return serializer
+
+    def lock_destination(self, course):
+        locked = Course.objects.select_for_update().get(pk=course.pk)
+        if not is_admin(self.request.user) and not assigned_classes(self.request.user).filter(pk=locked.pk).exists():
+            raise NotFound()
+
+    @transaction.atomic
     def perform_create(self, serializer):
+        self.lock_destination(serializer.validated_data['course'])
         # The owner is always the logged-in user, never a value from the browser.
         serializer.save(owner=self.request.user)
+
+    @transaction.atomic
+    def update(self, request, *args, **kwargs):
+        return super().update(request, *args, **kwargs)
+
+    def get_queryset(self):
+        qs = super().get_queryset()
+        if self.action in ('update', 'partial_update'):
+            return qs.select_for_update(of=('self',))
+        return qs
+
+    def perform_update(self, serializer):
+        destination = serializer.validated_data.get('course')
+        if destination and destination.pk != serializer.instance.course_id:
+            self.lock_destination(destination)
+        serializer.save()
     filter_backends = [filters.SearchFilter, DjangoFilterBackend]
     search_fields = ['title', 'notes']
     filterset_fields = ['course', 'status']
 
     @action(detail=False, methods=['post'], url_path='start-now')
+    @transaction.atomic
     def start_now(self, request):
         """Create (or resume) today's session for the class that is scheduled now.
  
@@ -218,17 +262,21 @@ class LessonSessionViewSet(OwnedQuerysetMixin, viewsets.ModelViewSet):
             now = timezone.localtime(now)
         today = now.date()
  
+        courses_allowed = Course.objects.all()
+        if not is_admin(request.user):
+            owned_open = LessonSession.objects.filter(owner=request.user, status__in=LessonSession.OPEN_STATUSES)
+            courses_allowed = assigned_classes(request.user) | Course.objects.filter(pk__in=owned_open.values('course_id'))
         course_id = request.data.get('course')
         if course_id:
             try:
-                course = Course.objects.get(pk=course_id)
+                course = courses_allowed.get(pk=course_id)
             except (Course.DoesNotExist, ValueError, TypeError):
                 return Response({'detail': 'Course not found.'}, status=status.HTTP_404_NOT_FOUND)
         else:
             soon = (now + timedelta(minutes=15)).time()
             current = now.time()
             meetings = CourseMeeting.objects.select_related('course').filter(
-                weekday=now.weekday(), start_time__lte=soon, end_time__gte=current)
+                course__in=courses_allowed, weekday=now.weekday(), start_time__lte=soon, end_time__gte=current)
             courses = {}
             for m in meetings:
                 courses[m.course_id] = m.course
@@ -244,6 +292,7 @@ class LessonSessionViewSet(OwnedQuerysetMixin, viewsets.ModelViewSet):
                 }, status=status.HTTP_409_CONFLICT)
             course = list(courses.values())[0]
  
+        course = Course.objects.select_for_update().get(pk=course.pk)
         existing = LessonSession.objects.filter(
             course=course, status__in=LessonSession.OPEN_STATUSES
         ).order_by('-date', '-created_at').first()
@@ -261,6 +310,8 @@ class LessonSessionViewSet(OwnedQuerysetMixin, viewsets.ModelViewSet):
                 'open_session': existing.id,
             }, status=status.HTTP_409_CONFLICT)
  
+        if not is_admin(request.user) and not assigned_classes(request.user).filter(pk=course.pk).exists():
+            raise NotFound()
         session = LessonSession.objects.create(
             course=course,
             title='%s - %s' % (course.code, now.strftime('%a %b %d')),
