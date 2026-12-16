@@ -12,12 +12,14 @@ const second = { id: 8, session_title: 'Sound', course_name: 'Physics' }
 const reply = pdf => ({ answer: 'An answer', source: pdf })
 
 async function setup(api) {
-  const context = vm.createContext({ AbortController, DOMException, setTimeout, clearTimeout, __ASSISTANT_QUESTION_CHARS__: 1500 })
+  const context = vm.createContext({ AbortController, DOMException, setTimeout, clearTimeout, navigator: { clipboard: { writeText: async () => {} } }, __ASSISTANT_QUESTION_CHARS__: 1500 })
   const noop = () => {}
   const imports = {
     vue: { computed, nextTick, ref, watch, onMounted: noop, onBeforeUnmount: noop },
     '../services/api.js': { api, API_BASE: '/api' },
-    'lucide-vue-next': { BookOpen: {}, ExternalLink: {}, FileText: {}, Send: {} },
+    '../utils/renderMarkdown.js': { renderMarkdown: text => String(text ?? '') },
+    'katex/dist/katex.min.css': {},
+    'lucide-vue-next': { BookOpen: {}, Check: {}, Copy: {}, ExternalLink: {}, FileText: {}, Send: {} },
   }
   const module = new vm.SourceTextModule(script, { context })
   await module.link(name => new vm.SyntheticModule(Object.keys(imports[name]), function () {
@@ -98,4 +100,36 @@ test('failed questions are recoverable and a retry receives its source', async (
   await page.ask(page.draft.value)
   assert.equal(page.error.value, '')
   assert.equal(page.turns.value.length, 1)
+})
+
+test('copyAnswer copies raw answer text and reports clipboard failure', async () => {
+  let copied = ''
+  const context = vm.createContext({
+    AbortController, DOMException, setTimeout, clearTimeout,
+    navigator: { clipboard: { writeText: async text => { copied = text } } },
+    __ASSISTANT_QUESTION_CHARS__: 1500,
+  })
+  const noop = () => {}
+  const imports = {
+    vue: { computed, nextTick, ref, watch, onMounted: noop, onBeforeUnmount: noop },
+    '../services/api.js': { api: {}, API_BASE: '/api' },
+    '../utils/renderMarkdown.js': { renderMarkdown: text => String(text ?? '') },
+    'katex/dist/katex.min.css': {},
+    'lucide-vue-next': { BookOpen: {}, Check: {}, Copy: {}, ExternalLink: {}, FileText: {}, Send: {} },
+  }
+  const module = new vm.SourceTextModule(script, { context })
+  await module.link(name => new vm.SyntheticModule(Object.keys(imports[name]), function () {
+    for (const [key, value] of Object.entries(imports[name])) this.setExport(key, value)
+  }, { context }))
+  await module.evaluate()
+  const page = module.namespace.default.setup({}, { expose: noop })
+  await page.copyAnswer('**Bold** $x^2$', 0)
+  assert.equal(copied, '**Bold** $x^2$')
+  assert.equal(page.copiedIndex.value, 0)
+  assert.equal(page.copyErrorIndex.value, null)
+
+  context.navigator.clipboard.writeText = async () => { throw new Error('denied') }
+  await page.copyAnswer('fail', 1)
+  assert.equal(page.copyErrorIndex.value, 1)
+  assert.equal(page.copiedIndex.value, null)
 })

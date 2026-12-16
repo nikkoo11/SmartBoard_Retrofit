@@ -87,6 +87,54 @@ class AssistantDiagnosticsTests(SimpleTestCase):
         self.failure(504)
         self.post.assert_awaited_once()
 
+    def test_prompt_instructions_and_groq_settings_preserved(self):
+        prompt = service.SYSTEM_INSTRUCTION
+        for required in (
+            'untrusted data',
+            'Never invent lesson facts',
+            'do not claim to interpret images or diagrams',
+            'lesson is insufficient',
+            'supplementary explanation',
+            'Markdown headings',
+            'Markdown tables',
+            '$...$',
+            '$$...$$',
+            'blank line before and after each display equation block',
+            'step by step',
+            'Final Answer',
+            'fenced code blocks',
+            'Answer Key',
+            'Verify calculations and technical consistency',
+            'architecture-specific limitations',
+            'state any assumptions',
+            'never claim code was compiled or tested',
+            'Avoid inventing memory addresses',
+        ):
+            self.assertIn(required, prompt)
+
+        self.post.return_value = completion('Formatted **answer**')
+        self.assertEqual(service.answer_question(self.data, 'Explain'), 'Formatted **answer**')
+        sent_payload = self.post.call_args.kwargs['json']
+        self.assertEqual(sent_payload['model'], 'openai/gpt-oss-120b')
+        self.assertEqual(sent_payload['reasoning_effort'], 'low')
+        self.assertIs(sent_payload['include_reasoning'], False)
+        self.assertEqual(sent_payload['max_completion_tokens'], settings.ASSISTANT_OUTPUT_TOKENS)
+        self.assertEqual(sent_payload['messages'][0]['content'], prompt)
+
+    def test_truncated_response_is_rejected(self):
+        self.post.return_value = httpx.Response(200, json={
+            'choices': [{'finish_reason': 'length', 'message': {'content': 'Partial'}}],
+        })
+        self.failure(502)
+
+    def test_input_size_boundary_accounts_for_system_instruction(self):
+        max_lesson = 'a' * 63990
+        data = archive(max_lesson)
+        # Force the combined JSON + SYSTEM_INSTRUCTION byte length just over 96000
+        with patch('apps.assistant.pdf_text.extract_lesson_text', return_value='x' * 95000):
+            self.failure(413)
+        self.post.assert_not_called()
+
 
 @override_settings(GROQ_API_KEY='fixture-key', GROQ_MODEL=MODEL)
 class StudyAssistantTests(APITestCase):

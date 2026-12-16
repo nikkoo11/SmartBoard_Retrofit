@@ -1,7 +1,9 @@
 <script setup>
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
-import { BookOpen, ExternalLink, FileText, Send } from 'lucide-vue-next'
+import { BookOpen, Check, Copy, ExternalLink, FileText, Send } from 'lucide-vue-next'
+import 'katex/dist/katex.min.css'
 import { api, API_BASE } from '../services/api.js'
+import { renderMarkdown } from '../utils/renderMarkdown.js'
 
 const questionLimit = __ASSISTANT_QUESTION_CHARS__
 const actions = [
@@ -22,7 +24,29 @@ const turns = ref([])
 const pending = ref('')
 const error = ref('')
 const questionBox = ref(null)
+const copiedIndex = ref(null)
+const copyErrorIndex = ref(null)
 let activeRequest
+let copyTimer
+
+async function copyAnswer(text, index) {
+  clearTimeout(copyTimer)
+  copiedIndex.value = null
+  copyErrorIndex.value = null
+  try {
+    if (!navigator?.clipboard?.writeText) {
+      throw new Error('Clipboard unavailable')
+    }
+    await navigator.clipboard.writeText(String(text ?? ''))
+    copiedIndex.value = index
+  } catch {
+    copyErrorIndex.value = index
+  }
+  copyTimer = setTimeout(() => {
+    copiedIndex.value = null
+    copyErrorIndex.value = null
+  }, 2000)
+}
 
 function pdfLink(pdf) {
   // Resolve only the protected document path against the configured API origin.
@@ -115,7 +139,10 @@ async function ask(text) {
 }
 
 onMounted(loadMaterials)
-onBeforeUnmount(cancelQuestion)
+onBeforeUnmount(() => {
+  clearTimeout(copyTimer)
+  cancelQuestion()
+})
 </script>
 
 <template>
@@ -162,7 +189,16 @@ onBeforeUnmount(cancelQuestion)
       <div role="log" aria-label="Lesson questions and answers" aria-live="polite">
         <article v-for="(turn, index) in turns" :key="index">
           <h3>Your question</h3><p class="message">{{ turn.question }}</p>
-          <h3>Assistant</h3><p class="message">{{ turn.answer }}</p>
+          <div class="answer-header">
+            <h3>Assistant</h3>
+            <button type="button" class="copy-btn" @click="copyAnswer(turn.answer, index)"
+              :aria-label="copiedIndex === index ? 'Copied answer' : 'Copy answer'">
+              <Check v-if="copiedIndex === index" aria-hidden="true" />
+              <Copy v-else aria-hidden="true" />
+              <span>{{ copiedIndex === index ? 'Copied' : (copyErrorIndex === index ? 'Copy failed' : 'Copy answer') }}</span>
+            </button>
+          </div>
+          <div class="assistant-markdown" v-html="renderMarkdown(turn.answer)" />
           <a class="source" :href="pdfLink(turn.source)" target="_blank" rel="noopener">
             <FileText aria-hidden="true" />
             Source · {{ [turn.source.session_title || ('PDF ' + turn.source.id), turn.source.course_name].filter(Boolean).join(' · ') }}
@@ -217,6 +253,45 @@ a svg, .btn svg { width: 16px; height: 16px; flex-shrink: 0; }
 .light:hover:enabled { background: #e3edf6; }
 article, .waiting { background: #f3f6fa; border-radius: 8px; padding: 1rem; margin: .8rem 0; }
 .message { white-space: pre-wrap; color: #192e48; margin: .3rem 0 .8rem; }
+.answer-header { display: flex; align-items: center; justify-content: space-between; gap: .75rem; flex-wrap: wrap; }
+.copy-btn {
+  display: inline-flex; align-items: center; gap: .4rem;
+  min-height: 36px; padding: .25rem .65rem; border-radius: 6px;
+  font-size: .8125rem; font-weight: 600; color: #234767;
+  background: #ffffff; border: 1px solid #b8c8d8; cursor: pointer;
+}
+.copy-btn:hover { background: #e3edf6; }
+.copy-btn svg { width: 14px; height: 14px; flex-shrink: 0; }
+.assistant-markdown { color: #192e48; line-height: 1.65; font-size: .96875rem; margin: .45rem 0 .85rem; overflow-wrap: break-word; }
+.assistant-markdown :deep(> :first-child) { margin-top: 0; }
+.assistant-markdown :deep(> :last-child) { margin-bottom: 0; }
+.assistant-markdown :deep(h1),
+.assistant-markdown :deep(h2),
+.assistant-markdown :deep(h3),
+.assistant-markdown :deep(h4) { color: #11253f; font-weight: 700; line-height: 1.3; margin: 1.05rem 0 .45rem; }
+.assistant-markdown :deep(h1) { font-size: 1.25rem; }
+.assistant-markdown :deep(h2) { font-size: 1.125rem; border-bottom: 1px solid #d9e2ec; padding-bottom: .25rem; }
+.assistant-markdown :deep(h3) { font-size: 1rem; }
+.assistant-markdown :deep(h4) { font-size: .95rem; }
+.assistant-markdown :deep(p) { color: #192e48; margin: .6rem 0; }
+.assistant-markdown :deep(ul),
+.assistant-markdown :deep(ol) { margin: .55rem 0 .75rem; padding-left: 1.4rem; }
+.assistant-markdown :deep(ul) { list-style-type: disc; }
+.assistant-markdown :deep(ol) { list-style-type: decimal; }
+.assistant-markdown :deep(li) { margin: .3rem 0; }
+.assistant-markdown :deep(blockquote) { border-left: 3px solid #518cc4; padding-left: .85rem; margin: .7rem 0; color: #305982; }
+.assistant-markdown :deep(code) { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: .875em; background: #e6eef6; color: #11253f; padding: .12rem .35rem; border-radius: 4px; }
+.assistant-markdown :deep(pre) { background: #11253f; color: #f2f6fa; padding: .85rem 1rem; border-radius: 8px; overflow-x: auto; margin: .75rem 0; line-height: 1.5; }
+.assistant-markdown :deep(pre code) { background: transparent; color: inherit; padding: 0; font-size: .85rem; }
+.assistant-markdown :deep(.table-scroll) { overflow-x: auto; max-width: 100%; margin: .75rem 0; border: 1px solid #d9e2ec; border-radius: 8px; background: #ffffff; }
+.assistant-markdown :deep(table) { width: 100%; border-collapse: collapse; font-size: .9rem; text-align: left; }
+.assistant-markdown :deep(th),
+.assistant-markdown :deep(td) { padding: .5rem .75rem; border-bottom: 1px solid #d9e2ec; vertical-align: top; }
+.assistant-markdown :deep(th) { background: #e8eff6; color: #11253f; font-weight: 700; }
+.assistant-markdown :deep(tr:last-child td) { border-bottom: 0; }
+.assistant-markdown :deep(.katex-display) { overflow-x: auto; overflow-y: hidden; max-width: 100%; padding: .35rem 0; margin: .65rem 0; }
+.assistant-markdown :deep(.plain-fallback) { white-space: pre-wrap; margin: 0; }
+.assistant-markdown :deep(a) { color: #1d4ed8; text-decoration: underline; }
 form { border-top: 1px solid #d9e2ec; padding-top: 1rem; }
 textarea { width: 100%; resize: vertical; min-height: 5rem; }
 .compose-line { justify-content: space-between; margin-top: .5rem; }
