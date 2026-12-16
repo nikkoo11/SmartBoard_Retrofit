@@ -43,13 +43,14 @@ from .ocr_service import run_ocr, run_gemini_ocr, _sanitize_error
 from .cleaning_service import clean_for_ocr, clean_board_image, find_text_region
 from .processing_service import process_session_automatically, retry_session_processing, SessionProcessingError
 from .tasks import (
-    enqueue_process_session,
     enqueue_retry_session,
     ensure_capture_ocr_task,
 )
 from rest_framework.exceptions import PermissionDenied, ValidationError
 from .permissions import (IsAdminRole, IsAdminOrReadOnly, IsAdminOrTeacherRole,
                           OwnedQuerysetMixin, can_access_session, role_of, is_student)
+from uuid import uuid4
+from .lesson_commands import lock_state, locked_lesson, clear_state, capture_locked, end_locked
 from .pdf_access import visible_pdfs
 from .class_management import assigned_classes
 from .permissions import is_admin
@@ -130,12 +131,6 @@ def _armed_session(state, now=None):
     return state.armed_session
 
 
-def _clear_camera_state(state, save=True):
-    state.armed_session = None
-    state.armed_at = None
-    state.expires_at = None
-    if save:
-        state.save()
 
 
 def _validate_jpeg_upload(file_obj):
@@ -230,7 +225,7 @@ class LessonSessionViewSet(OwnedQuerysetMixin, viewsets.ModelViewSet):
 
     def get_queryset(self):
         qs = super().get_queryset()
-        if self.action in ('update', 'partial_update'):
+        if self.action in ('update', 'partial_update', 'arm', 'disarm'):
             return qs.select_for_update(of=('self',))
         return qs
 
@@ -330,13 +325,14 @@ class LessonSessionViewSet(OwnedQuerysetMixin, viewsets.ModelViewSet):
         return Response(serializer.data, status=status.HTTP_201_CREATED if created else status.HTTP_200_OK)
 
     @action(detail=True, methods=['post'], url_path='arm')
+    @transaction.atomic
     def arm(self, request, pk=None):
         """Explicitly arm this session for the camera."""
+        state = lock_state()
         session = self.get_object()
         if session.status == 'finalized':
             return Response({'detail': 'Cannot arm a finalized session.'},
                             status=status.HTTP_409_CONFLICT)
-        state = _get_camera_state()
         current = _armed_session(state)
         if current is not None and current.pk != session.pk:
             return Response(
@@ -350,10 +346,11 @@ class LessonSessionViewSet(OwnedQuerysetMixin, viewsets.ModelViewSet):
             minutes = getattr(settings, 'DEVICE_SESSION_TIMEOUT_MINUTES', 120)
         minutes = max(1, min(minutes, 24 * 60))
         now = timezone.now()
+        state.arm_generation = uuid4()
         state.armed_session = session
         state.armed_at = now
         state.expires_at = now + timedelta(minutes=minutes)
-        state.save()
+        state.save(update_fields=['arm_generation', 'armed_session', 'armed_at', 'expires_at', 'updated_at'])
         if session.status != 'capturing':
             session.status = 'capturing'
             session.save(update_fields=['status'])
@@ -363,14 +360,15 @@ class LessonSessionViewSet(OwnedQuerysetMixin, viewsets.ModelViewSet):
         })
 
     @action(detail=True, methods=['post'], url_path='disarm')
+    @transaction.atomic
     def disarm(self, request, pk=None):
         """Safely disarm this session (teacher-initiated)."""
+        state = lock_state()
         session = self.get_object()
-        state = _get_camera_state()
         if state.armed_session_id != session.pk:
             return Response({'detail': 'This session is not the armed session.'},
                             status=status.HTTP_409_CONFLICT)
-        _clear_camera_state(state)
+        clear_state(state)
         if session.status == 'capturing':
             session.status = 'processing'
             session.save(update_fields=['status'])
@@ -1037,50 +1035,8 @@ def device_end_session(request):
     """Long-press on the camera ends the armed session and triggers automatic processing."""
     if not _device_token_ok(request):
         return _device_forbidden()
-    state = _get_camera_state()
-    session = _armed_session(state)
-    if session is None:
-        return Response({'detail': 'No session is armed.'},
-                        status=status.HTTP_409_CONFLICT)
-    session = LessonSession.objects.select_for_update().get(pk=session.pk)
-    # Only allow ending if session is actively capturing
-    if session.status != 'capturing':
-        return Response({
-            'detail': 'Session cannot be ended from current state.',
-            'session_status': session.status,
-        }, status=status.HTTP_409_CONFLICT)
-    _clear_camera_state(state)
-    session.status = 'processing'
-    session.ended_at = timezone.now()
-    session.processing_error = ''
-    session.processing_started_at = timezone.now()
-    session.retry_count = 0
-
-    if settings.OCR_UPLOAD_TRIGGER_ENABLED:
-        # Upload-triggered Gemini worker handles each Capture asynchronously;
-        # do not queue legacy session-wide Tesseract OCR.
-        session.processing_status = 'pending' if session.processing_tasks.filter(
-            task_type='ocr_capture', capture__isnull=False, status__in=['pending', 'running'],
-        ).exists() else 'awaiting_review'
-        session.save(update_fields=[
-            'status', 'ended_at', 'processing_status',
-            'processing_error', 'processing_started_at', 'retry_count',
-        ])
-    else:
-        session.processing_status = 'pending'
-        session.save(update_fields=[
-            'status', 'ended_at', 'processing_status',
-            'processing_error', 'processing_started_at', 'retry_count',
-        ])
-        enqueue_process_session(session.id)
-
-    return Response({
-        'ended': True,
-        'session_id': session.id,
-        'status': session.status,
-        'processing_status': session.processing_status,
-        'capture_count': session.captures.count(),
-    })
+    state = lock_state()
+    return end_locked(state, locked_lesson(state))
 
 
 # ---------------------------------------------------------------- capture commands (device + teacher)
@@ -1096,42 +1052,9 @@ def device_capture_request(request):
     """
     if not _device_token_ok(request):
         return _device_forbidden()
-    state = _get_camera_state()
-    session = _armed_session(state)
-    if session is None:
-        return Response({'detail': 'No session is armed.'},
-                        status=status.HTTP_409_CONFLICT)
-    if session.status != 'capturing':
-        return Response({
-            'detail': 'Session is not in capturing state.',
-            'session_status': session.status,
-        }, status=status.HTTP_409_CONFLICT)
-
-    # Deduplicate: do not create a new command while an unresolved one exists.
-    # Lock the session row first to serialize concurrent requests and prevent
-    # a race where multiple threads all see "no existing command" simultaneously.
     with transaction.atomic():
-        session = LessonSession.objects.select_for_update().get(pk=session.pk)
-        existing = (CaptureCommand.objects
-                    .select_for_update()
-                    .filter(session=session)
-                    .filter(status__in=['pending', 'processing'])
-                    .order_by('created_at')
-                    .first())
-        if existing:
-            return Response({
-                'command_id': str(existing.id),
-                'session_id': session.id,
-                'status': existing.status,
-                'detail': 'Unresolved command already exists.',
-            }, status=status.HTTP_200_OK)
-
-        command = CaptureCommand.objects.create(session=session, status='pending')
-        return Response({
-            'command_id': str(command.id),
-            'session_id': session.id,
-            'status': command.status,
-        }, status=status.HTTP_201_CREATED)
+        state = lock_state()
+        return capture_locked(state, locked_lesson(state))
 
 
 @api_view(['GET'])
@@ -1375,11 +1298,11 @@ def device_finalize(request):
     """Long-press finalization: generate one cumulative session PDF."""
     if not _device_token_ok(request):
         return _device_forbidden()
-    state = _get_camera_state()
-    session = _armed_session(state)
+    state = lock_state()
+    session = locked_lesson(state)
     if session is None:
         return Response({'detail': 'No session is armed.'}, status=status.HTTP_409_CONFLICT)
-    _clear_camera_state(state)
+    clear_state(state)
     if session.captures.count() == 0:
         if session.status == 'capturing':
             session.status = 'processing'
@@ -1846,7 +1769,13 @@ def student_join_section(request):
 @permission_classes([IsAuthenticated])
 def auth_logout(request):
     """End the authenticated teacher's session."""
-    django_logout(request)
+    if settings.MOBILE_CONTROLLER_ENABLED and settings.SESSION_ENGINE == 'django.contrib.sessions.backends.db':
+        from django.contrib.sessions.models import Session
+        with transaction.atomic():
+            Session.objects.select_for_update().filter(pk=request.session.session_key).first()
+            django_logout(request)
+    else:
+        django_logout(request)
     return Response({'logged_out': True})
 
 

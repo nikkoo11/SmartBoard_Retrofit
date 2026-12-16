@@ -10,6 +10,7 @@ load_dotenv(BASE_DIR / '.env')
 DEBUG = os.environ.get('DJANGO_DEBUG', 'False') == 'True'
 
 OCR_UPLOAD_TRIGGER_ENABLED = False
+MOBILE_CONTROLLER_ENABLED = False
 
 
 def _assistant_limit(name, default, maximum):

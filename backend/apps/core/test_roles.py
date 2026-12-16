@@ -90,14 +90,26 @@ class RoleAccessTests(APITestCase):
             self.client.post('/api/sessions/%d/generate-pdf/' % self.s1.id).status_code, 404)
 
     def test_start_now_does_not_reveal_another_teachers_session(self):
+        # Unassigned professor gets 404 and no session title leakage.
         self.client.force_authenticate(self.t2)
         response = self.client.post(
             '/api/sessions/start-now/', {'course': self.course.id}, format='json')
-        self.assertEqual(response.status_code, 409)
+        self.assertEqual(response.status_code, 404)
         self.assertNotIn('T1 private lesson', response.content.decode())
 
+        # Assigned professor on a course with another teacher's open session gets 409 without leakage.
+        reassigned_course = Course.objects.create(
+            code='DSP2', name='DSP II', assigned_professor=self.t2.teacher_profile)
+        LessonSession.objects.create(
+            course=reassigned_course, title='T1 private lesson', date='2026-11-02', owner=self.t1)
+        conflict_response = self.client.post(
+            '/api/sessions/start-now/', {'course': reassigned_course.id}, format='json')
+        self.assertEqual(conflict_response.status_code, 409)
+        self.assertNotIn('T1 private lesson', conflict_response.content.decode())
+
     def test_owner_is_set_by_server_not_browser(self):
-        other_course = Course.objects.create(code='NET', name='Networks')
+        other_course = Course.objects.create(
+            code='NET', name='Networks', assigned_professor=self.t1.teacher_profile)
         self.client.force_authenticate(self.t1)
         response = self.client.post('/api/sessions/', {
             'course': other_course.id, 'title': 'My lesson', 'date': '2026-11-03',

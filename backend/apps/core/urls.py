@@ -1,5 +1,6 @@
 ﻿from rest_framework.routers import DefaultRouter
 from django.urls import path, include
+from .mobile_controller import ControllerStatus, IssueTicket, RedeemTicket
 from .views import (CourseViewSet, CourseMeetingViewSet, LessonSessionViewSet, CaptureViewSet, PdfDocumentViewSet,
                     device_status, device_capture, device_end_session, device_finalize, device_retry_processing, device_processing_status,
                     device_capture_request, device_capture_commands, device_capture_command_claim,
@@ -24,6 +25,9 @@ router.register(r'registration-codes', RegistrationCodeViewSet, basename='regist
 router.register(r'teacher-approvals', TeacherApprovalViewSet, basename='teacher-approval')
 
 urlpatterns = [
+    path('controller/lessons/<int:lesson_id>/status/', ControllerStatus.as_view()),
+    path('controller/tickets/', IssueTicket.as_view()),
+    path('controller/redeem/', RedeemTicket.as_view()),
     path('auth/google/status/', google_oidc.status),
     path('auth/google/start/', google_oidc.start),
     path('auth/google/link/', google_oidc.link),

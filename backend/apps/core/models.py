@@ -193,6 +193,35 @@ class PdfDocument(models.Model):
         return f'PDF for {self.session}'
 
 
+class ControllerBoard(models.Model):
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    credential_digest = models.CharField(max_length=64, unique=True)
+    enabled = models.BooleanField(default=False)
+
+
+class ControllerTicket(models.Model):
+    digest = models.CharField(max_length=64, primary_key=True)
+    board = models.ForeignKey(ControllerBoard, on_delete=models.CASCADE)
+    user = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.CASCADE)
+    lesson = models.ForeignKey(LessonSession, on_delete=models.CASCADE)
+    login = models.ForeignKey('sessions.Session', on_delete=models.CASCADE)
+    generation = models.UUIDField()
+    action = models.CharField(max_length=7)
+    issued_at = models.DateTimeField()
+    expires_at = models.DateTimeField(db_index=True)
+    consumed_at = models.DateTimeField(null=True)
+    receipt = models.JSONField(null=True)
+
+    class Meta:
+        constraints = [
+            models.CheckConstraint(condition=models.Q(action__in=['capture', 'end']), name='controller_action'),
+            models.CheckConstraint(condition=models.Q(expires_at__gt=models.F('issued_at')), name='controller_expiry'),
+            models.CheckConstraint(condition=(models.Q(consumed_at__isnull=True, receipt__isnull=True) |
+                                              models.Q(consumed_at__isnull=False, receipt__isnull=False)),
+                                   name='controller_receipt'),
+        ]
+
+
 class CameraState(models.Model):
     """Singleton row holding the currently armed camera session.
 
@@ -200,6 +229,8 @@ class CameraState(models.Model):
     is idle. This makes the armed state survive server restarts and be
     visible to every worker process.
     """
+    controller_board = models.OneToOneField(ControllerBoard, null=True, on_delete=models.SET_NULL)
+    arm_generation = models.UUIDField(null=True)
     armed_session = models.OneToOneField(
         LessonSession, on_delete=models.SET_NULL, null=True, blank=True,
         related_name='camera_state')
