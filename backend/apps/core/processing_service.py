@@ -361,6 +361,14 @@ def retry_session_processing(session_id):
 
 
 
+def lock_current_task(task):
+    """Inside an atomic block, fence writes from an expired OCR claim."""
+    tasks = ProcessingTask.objects.select_for_update().filter(pk=task.pk)
+    if task.task_type == 'ocr_capture':
+        tasks = tasks.filter(status='running', attempt=task.attempt, started_at=task.started_at)
+    return tasks.first()
+
+
 def process_capture_ocr(task):
     """Process a single Capture asynchronously using OpenCV cleaning + Gemini OCR only."""
     if not task.capture_id:
@@ -374,8 +382,13 @@ def process_capture_ocr(task):
     if capture.session_id != task.session_id or capture.session is None:
         raise SessionProcessingError('Capture session does not match task session.', stage='init')
 
+    def require_claim():
+        if lock_current_task(task) is None:
+            raise SessionProcessingError('OCR claim expired.', stage='ocr')
+
     def _mark_capture_failed(safe_message):
         with transaction.atomic():
+            require_claim()
             locked = Capture.objects.select_for_update().get(pk=capture.pk)
             locked.status = 'failed'
             locked.ocr_engine = 'gemini'
@@ -385,10 +398,12 @@ def process_capture_ocr(task):
                 'status', 'ocr_engine', 'error_message', 'processed_at',
             ])
 
-    capture.status = 'processing'
-    capture.ocr_engine = 'gemini'
-    capture.error_message = ''
-    capture.save(update_fields=['status', 'ocr_engine', 'error_message'])
+    with transaction.atomic():
+        require_claim()
+        capture.status = 'processing'
+        capture.ocr_engine = 'gemini'
+        capture.error_message = ''
+        capture.save(update_fields=['status', 'ocr_engine', 'error_message'])
 
     if not capture.image:
         safe_msg = 'Capture has no original image.'
@@ -401,11 +416,13 @@ def process_capture_ocr(task):
         _mark_capture_failed(safe_msg)
         raise SessionProcessingError(safe_msg, stage='cleaning')
 
-    _update_task_progress(task, 'cleaning', 10, 'Cleaning image')
+    with transaction.atomic():
+        require_claim()
+        _update_task_progress(task, 'cleaning', 10, 'Cleaning image')
 
     output_dir = os.path.join(settings.MEDIA_ROOT, 'board_cleaned')
     os.makedirs(output_dir, exist_ok=True)
-    filename = 'cleaned_%s.png' % capture.id
+    filename = f'cleaned_{capture.id}_{task.pk}_{task.attempt}.png'
     output_path = os.path.join(output_dir, filename)
 
     try:
@@ -413,35 +430,41 @@ def process_capture_ocr(task):
         with open(output_path, 'rb') as f:
             capture.cleaned_image.save(filename, ContentFile(f.read()), save=False)
         capture.clean_ms = clean_result.get('clean_ms', 0) if isinstance(clean_result, dict) else 0
-        capture.save(update_fields=['cleaned_image', 'clean_ms'])
+        with transaction.atomic():
+            require_claim()
+            capture.save(update_fields=['cleaned_image', 'clean_ms'])
     except Exception as exc:
         safe_msg = _sanitize_error('Image cleaning failed: %s' % exc, max_length=500)
         _mark_capture_failed(safe_msg)
         raise SessionProcessingError(safe_msg, stage='cleaning')
 
-    task.stage = 'ocr'
-    task.progress = 40
-    task.stage_detail = 'Running Gemini OCR'
-    task.gemini_started_at = timezone.now()
-    task.save(update_fields=['stage', 'progress', 'stage_detail', 'gemini_started_at'])
+    with transaction.atomic():
+        require_claim()
+        task.stage = 'ocr'
+        task.progress = 40
+        task.stage_detail = 'Running Gemini OCR'
+        task.gemini_started_at = timezone.now()
+        task.save(update_fields=['stage', 'progress', 'stage_detail', 'gemini_started_at'])
 
     ocr_source_path = capture.cleaned_image.path if capture.cleaned_image else output_path
     try:
         result = run_gemini_ocr(ocr_source_path, capture_id=capture.pk)
     except Exception as exc:
-        task.gemini_finished_at = timezone.now()
-        task.save(update_fields=['gemini_finished_at'])
+        with transaction.atomic():
+            require_claim()
+            task.gemini_finished_at = timezone.now()
+            task.save(update_fields=['gemini_finished_at'])
         safe_msg = _sanitize_error(str(exc), max_length=500)
         _mark_capture_failed(safe_msg)
         raise SessionProcessingError(safe_msg, stage='ocr')
 
     task.gemini_finished_at = timezone.now()
-    task.save(update_fields=['gemini_finished_at'])
 
     text = result.get('text', '')
     engine = result.get('engine', 'gemini')
 
     with transaction.atomic():
+        require_claim()
         locked_capture = Capture.objects.select_for_update().get(pk=capture.pk)
         locked_capture.ocr_engine = engine
         locked_capture.processed_at = timezone.now()
@@ -459,11 +482,11 @@ def process_capture_ocr(task):
 
         locked_capture.save(update_fields=update_fields)
 
-    task.result_saved_at = timezone.now()
-    task.stage = 'done'
-    task.progress = 100
-    task.stage_detail = 'Completed'
-    task.save(update_fields=['result_saved_at', 'stage', 'progress', 'stage_detail'])
+        task.result_saved_at = timezone.now()
+        task.stage = 'done'
+        task.progress = 100
+        task.stage_detail = 'Completed'
+        task.save(update_fields=['gemini_finished_at', 'result_saved_at', 'stage', 'progress', 'stage_detail'])
 
     return {
         'status': 'completed',

@@ -1,5 +1,8 @@
 import time
 import logging
+from datetime import timedelta
+
+from django.conf import settings
 from django.core.management.base import BaseCommand
 from django.utils import timezone
 from django.db import transaction
@@ -8,11 +11,57 @@ from apps.core.models import ProcessingTask, LessonSession
 from apps.core.processing_service import (
     process_session_automatically,
     process_capture_ocr,
+    lock_current_task,
     SessionProcessingError,
 )
 from apps.core.ocr_service import _sanitize_error
 
 logger = logging.getLogger(__name__)
+
+
+def update_review_readiness(task):
+    if task.task_type != 'ocr_capture':
+        return
+    session = LessonSession.objects.select_for_update().get(pk=task.session_id)
+    if session.ended_at and session.processing_status == 'pending' and not session.processing_tasks.filter(
+        task_type='ocr_capture', capture__isnull=False, status__in=['pending', 'running'],
+    ).exists():
+        session.processing_status = 'awaiting_review'
+        session.save(update_fields=['processing_status'])
+
+
+def recover_stale_tasks():
+    """Recover interrupted capture OCR only; session jobs have separate retry semantics."""
+    now = timezone.now()
+    cutoff = now - timedelta(seconds=settings.OCR_STALE_TASK_TIMEOUT_SECONDS)
+    requeued = failed = 0
+    with transaction.atomic():
+        stale = ProcessingTask.objects.select_for_update(skip_locked=True).filter(
+            task_type='ocr_capture', status='running', started_at__lt=cutoff,
+        ).order_by('session_id', 'pk')
+        for task in stale:
+            if task.attempt < settings.OCR_MAX_ATTEMPTS:
+                # The next claim counts the attempt, not recovery.
+                task.status = 'pending'
+                task.started_at = None
+                task.stage = 'queued'
+                task.progress = 0
+                task.stage_detail = 'Interrupted OCR; queued for retry.'
+                task.save(update_fields=['status', 'started_at', 'stage', 'progress', 'stage_detail'])
+                requeued += 1
+            else:
+                message = _sanitize_error('OCR processing interrupted; maximum attempts reached.', max_length=60)
+                task.status = task.stage = 'failed'
+                task.completed_at = now
+                task.error_message = task.error_summary = task.stage_detail = message
+                task.save(update_fields=[
+                    'status', 'stage', 'completed_at', 'error_message', 'error_summary', 'stage_detail',
+                ])
+                update_review_readiness(task)
+                failed += 1
+    if requeued or failed:
+        logger.warning('Stale OCR tasks: %d requeued, %d failed', requeued, failed)
+    return requeued, failed
 
 
 class Command(BaseCommand):
@@ -42,6 +91,8 @@ class Command(BaseCommand):
 
         while True:
             try:
+                # First poll covers startup and --once as well.
+                recover_stale_tasks()
                 self.process_pending_tasks()
             except Exception as e:
                 logger.exception('Error in task worker')
@@ -101,11 +152,13 @@ class Command(BaseCommand):
 
             # Mark task as completed
             with transaction.atomic():
-                task = ProcessingTask.objects.select_for_update().get(pk=task.pk)
+                task = lock_current_task(task)
+                if task is None:
+                    return
                 task.status = 'completed'
                 task.completed_at = timezone.now()
                 task.save(update_fields=['status', 'completed_at'])
-                self.update_review_readiness(task)
+                update_review_readiness(task)
 
             self.stdout.write(self.style.SUCCESS(f'Task {task.id} completed: {result}'))
 
@@ -119,7 +172,9 @@ class Command(BaseCommand):
         """Mark task as failed and update session."""
         safe_message = _sanitize_error(error_message, max_length=500)
         with transaction.atomic():
-            task = ProcessingTask.objects.select_for_update().get(pk=task.pk)
+            task = lock_current_task(task)
+            if task is None:
+                return
             task.status = 'failed'
             task.error_message = safe_message
             task.stage = 'failed'
@@ -128,16 +183,6 @@ class Command(BaseCommand):
             task.save(update_fields=[
                 'status', 'error_message', 'stage', 'error_summary', 'completed_at',
             ])
-            self.update_review_readiness(task)
+            update_review_readiness(task)
 
         self.stderr.write(self.style.ERROR(f'Task {task.id} failed: {safe_message}'))
-
-    def update_review_readiness(self, task):
-        if task.task_type != 'ocr_capture':
-            return
-        session = LessonSession.objects.select_for_update().get(pk=task.session_id)
-        if session.ended_at and session.processing_status == 'pending' and not session.processing_tasks.filter(
-            task_type='ocr_capture', capture__isnull=False, status__in=['pending', 'running'],
-        ).exists():
-            session.processing_status = 'awaiting_review'
-            session.save(update_fields=['processing_status'])

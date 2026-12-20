@@ -9,7 +9,21 @@ load_dotenv(BASE_DIR / '.env')
 
 DEBUG = os.environ.get('DJANGO_DEBUG', 'False') == 'True'
 
-OCR_UPLOAD_TRIGGER_ENABLED = False
+def _positive_int(name, default):
+    try:
+        value = int(os.environ.get(name, default))
+    except ValueError:
+        raise ImproperlyConfigured(f'{name} must be a positive integer.') from None
+    if value < 1:
+        raise ImproperlyConfigured(f'{name} must be a positive integer.')
+    return value
+
+
+OCR_UPLOAD_TRIGGER_ENABLED = os.environ.get('OCR_UPLOAD_TRIGGER_ENABLED', '').strip().lower() in (
+    'true', '1', 'yes', 'on',
+)
+OCR_STALE_TASK_TIMEOUT_SECONDS = _positive_int('OCR_STALE_TASK_TIMEOUT_SECONDS', 150)
+OCR_MAX_ATTEMPTS = _positive_int('OCR_MAX_ATTEMPTS', 3)
 MOBILE_CONTROLLER_ENABLED = False
 
 

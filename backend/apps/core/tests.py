@@ -491,6 +491,81 @@ class LoginThrottleTests(TestCase):
         self.assertEqual(response.status_code, 401)
 
 
+@override_settings(DEVICE_TOKEN=DEVICE_TOKEN, OCR_UPLOAD_TRIGGER_ENABLED=True,
+                   STORAGES={'default': {'BACKEND': 'django.core.files.storage.InMemoryStorage'}})
+class CameraServiceTests(_DeviceTestBase):
+    claim_url = '/api/device/capture-commands/claim-next/'
+
+    def setUp(self):
+        super().setUp()
+        self.device = APIClient()
+        self.client.post(f'/api/sessions/{self.session.pk}/arm/')
+
+    def claim(self):
+        return self.device.post(self.claim_url, **self.auth)
+
+    def upload(self, command_id):
+        return self.device.post('/api/device/capture/', {
+            'command_id': str(command_id),
+            'image': SimpleUploadedFile('board.jpg', _real_jpeg_bytes(), content_type='image/jpeg'),
+        }, **self.auth)
+
+    def test_token_required_even_with_browser_session(self):
+        self.assertEqual(self.device.post(self.claim_url).status_code, 401)
+        self.assertEqual(self.client.post(self.claim_url, HTTP_AUTHORIZATION='Token invalid').status_code, 401)
+
+    def test_oldest_first_and_empty(self):
+        first = CaptureCommand.objects.create(session=self.session)
+        second = CaptureCommand.objects.create(session=self.session)
+        CaptureCommand.objects.filter(pk=first.pk).update(created_at=timezone.now() - timedelta(minutes=1))
+        for command in (first, second):
+            response = self.claim()
+            self.assertEqual(response.status_code, 200)
+            self.assertEqual(response.data, {'command_id': str(command.pk), 'session_id': self.session.pk})
+        self.assertEqual(self.claim().status_code, 204)
+
+    def test_inactive_and_disarmed(self):
+        command = CaptureCommand.objects.create(session=self.session)
+        LessonSession.objects.filter(pk=self.session.pk).update(status='draft')
+        self.assertEqual(self.claim().status_code, 204)
+        CameraState.objects.update(armed_session=None)
+        self.assertEqual(self.claim().status_code, 204)
+        command.refresh_from_db()
+        self.assertEqual(command.status, 'pending')
+
+    def test_browser_claim_is_exclusive_until_expiry(self):
+        command = CaptureCommand.objects.create(session=self.session)
+        url = f'/api/device/capture-commands/{command.pk}/claim/'
+        self.assertEqual(self.device.post(url, {'tab_id': 'tab'}, **self.auth).status_code, 403)
+        self.assertEqual(self.client.post(url, {'tab_id': 'tab'}).status_code, 200)
+        self.assertEqual(self.claim().status_code, 204)
+        self.assertEqual(self.upload(command.pk).status_code, 409)
+        CaptureCommand.objects.filter(pk=command.pk).update(claim_expires_at=timezone.now() - timedelta(seconds=1))
+        self.assertEqual(self.claim().data['command_id'], str(command.pk))
+
+    def test_command_upload_is_idempotent_and_clears_lcd(self):
+        command_id = self.device.post('/api/device/capture-request/', **self.auth).data['command_id']
+        self.assertEqual(self.claim().status_code, 200)
+        self.assertTrue(self.device.get('/api/device/status/', **self.auth).data['unresolved_command'])
+        first = self.upload(command_id)
+        self.assertEqual(first.status_code, 201)
+        duplicate = self.upload(command_id)
+        self.assertEqual(duplicate.status_code, 200)
+        self.assertEqual(first.data, duplicate.data)
+        capture = Capture.objects.get(session=self.session)
+        self.assertEqual(str(capture.capture_command_id), command_id)
+        self.assertEqual(capture.capture_command.status, 'completed')
+        self.assertEqual(capture.ocr_tasks.filter(task_type='ocr_capture').count(), 1)
+        self.assertFalse(self.device.get('/api/device/status/', **self.auth).data['unresolved_command'])
+
+    def test_wrong_instance_and_invalid_id_cannot_upload(self):
+        command = CaptureCommand.objects.create(session=self.session)
+        self.device.post(self.claim_url, HTTP_X_CAMERA_ID='other', **self.auth)
+        self.assertEqual(self.upload(command.pk).status_code, 409)
+        self.assertEqual(self.upload('bad').status_code, 400)
+        self.assertFalse(Capture.objects.exists())
+
+
 @override_settings(DEVICE_TOKEN=DEVICE_TOKEN)
 class CaptureCommandTests(_DeviceTestBase):
     """CaptureCommand queue: create, claim, complete, fail, dedup."""
@@ -2231,6 +2306,7 @@ class Checkpoint2ConcurrencyTests(TransactionTestCase):
         )
 
 
+@override_settings(OCR_STALE_TASK_TIMEOUT_SECONDS=150, OCR_MAX_ATTEMPTS=3)
 class Checkpoint3GeminiWorkerTests(_DeviceTestBase):
     """Checkpoint 3: process_tasks support for ocr_capture (Gemini-only) and teacher-review protection."""
 
@@ -2254,6 +2330,80 @@ class Checkpoint3GeminiWorkerTests(_DeviceTestBase):
     def _run_worker_once(self):
         from django.core.management import call_command
         call_command('process_tasks', once=True)
+
+    def _running_ocr(self, attempt=1, age=180):
+        return ProcessingTask.objects.create(
+            session=self.session, capture=self._create_capture_with_image(),
+            task_type='ocr_capture', status='running', stage='ocr', attempt=attempt,
+            started_at=timezone.now() - timedelta(seconds=age),
+        )
+
+    def test_recovery_only_counts_next_claim(self):
+        from unittest.mock import patch
+        from apps.core.management.commands.process_tasks import recover_stale_tasks
+
+        task = self._running_ocr()
+        self.assertEqual(recover_stale_tasks(), (1, 0))
+        task.refresh_from_db()
+        self.assertEqual((task.status, task.stage, task.started_at, task.attempt),
+                         ('pending', 'queued', None, 1))
+        self.assertIn('Interrupted', task.stage_detail)
+        self.assertEqual(recover_stale_tasks(), (0, 0))
+        with patch('apps.core.processing_service.run_gemini_ocr', return_value={'text': 'ok'}):
+            self._run_worker_once()
+        task.refresh_from_db()
+        self.assertEqual((task.status, task.attempt), ('completed', 2))
+
+    def test_exhausted_interruption_releases_review(self):
+        self.session.ended_at = timezone.now()
+        self.session.processing_status = 'pending'
+        self.session.save(update_fields=['ended_at', 'processing_status'])
+        task = self._running_ocr(attempt=3)
+        self._run_worker_once()
+        task.refresh_from_db()
+        self.session.refresh_from_db()
+        self.assertEqual((task.status, task.stage, task.attempt), ('failed', 'failed', 3))
+        self.assertIsNotNone(task.completed_at)
+        self.assertEqual(task.error_message, 'OCR processing interrupted; maximum attempts reached.')
+        self.assertEqual(task.error_summary, task.error_message)
+        self.assertEqual(self.session.processing_status, 'awaiting_review')
+
+    def test_recovery_ignores_fresh_and_session_tasks(self):
+        from apps.core.management.commands.process_tasks import recover_stale_tasks
+
+        self._running_ocr(age=60)
+        ProcessingTask.objects.create(session=self.session, status='running',
+                                      started_at=timezone.now() - timedelta(hours=1))
+        before = list(ProcessingTask.objects.values())
+        self.assertEqual(recover_stale_tasks(), (0, 0))
+        self.assertEqual(list(ProcessingTask.objects.values()), before)
+
+    def test_once_recovers_without_replacing_teacher_text(self):
+        from unittest.mock import patch
+
+        task = self._running_ocr()
+        Capture.objects.filter(pk=task.capture_id).update(text_reviewed=True, extracted_text='Teacher')
+        with patch('apps.core.processing_service.run_gemini_ocr', return_value={'text': 'Machine'}):
+            self._run_worker_once()
+        task.refresh_from_db()
+        self.assertEqual((task.status, task.attempt), ('completed', 2))
+        self.assertEqual(task.capture.extracted_text, 'Teacher')
+        self.assertTrue(task.capture.text_reviewed)
+
+    def test_late_result_cannot_finish_a_reclaimed_task(self):
+        from unittest.mock import patch
+
+        task = self._running_ocr()
+
+        def reclaim(*args, **kwargs):
+            ProcessingTask.objects.filter(pk=task.pk).update(attempt=3, started_at=timezone.now())
+            return {'text': 'Late result'}
+
+        with patch('apps.core.processing_service.run_gemini_ocr', side_effect=reclaim):
+            self._run_worker_once()
+        task.refresh_from_db()
+        self.assertEqual((task.status, task.attempt), ('running', 3))
+        self.assertEqual(task.capture.extracted_text, '')
 
     def test_ocr_capture_worker_runs_cleaning_and_gemini_only(self):
         from unittest.mock import patch

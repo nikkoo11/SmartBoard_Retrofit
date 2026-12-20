@@ -3,7 +3,7 @@ from django.urls import path, include
 from .mobile_controller import ControllerStatus, IssueTicket, RedeemTicket
 from .views import (CourseViewSet, CourseMeetingViewSet, LessonSessionViewSet, CaptureViewSet, PdfDocumentViewSet,
                     device_status, device_capture, device_end_session, device_finalize, device_retry_processing, device_processing_status,
-                    device_capture_request, device_capture_commands, device_capture_command_claim,
+                    device_capture_request, device_capture_commands, device_capture_command_claim, camera_claim,
                     device_capture_command_complete, device_capture_command_fail,
                     auth_login, auth_logout, auth_me, auth_register_student, auth_register_teacher, student_join_section,
                     notification_list, notification_unread_count, notification_mark_read, notification_mark_all_read,
@@ -41,6 +41,7 @@ urlpatterns = [
     path('device/capture/', device_capture, name='device-capture'),
     path('device/capture-request/', device_capture_request, name='device-capture-request'),
     path('device/capture-commands/', device_capture_commands, name='device-capture-commands'),
+    path('device/capture-commands/claim-next/', camera_claim, name='camera-claim'),
     path('device/capture-commands/<uuid:command_id>/claim/', device_capture_command_claim, name='device-capture-command-claim'),
     path('device/capture-commands/<uuid:command_id>/complete/', device_capture_command_complete, name='device-capture-command-complete'),
     path('device/capture-commands/<uuid:command_id>/fail/', device_capture_command_fail, name='device-capture-command-fail'),

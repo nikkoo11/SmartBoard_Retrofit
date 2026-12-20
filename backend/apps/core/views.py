@@ -49,7 +49,7 @@ from .tasks import (
 from rest_framework.exceptions import PermissionDenied, ValidationError
 from .permissions import (IsAdminRole, IsAdminOrReadOnly, IsAdminOrTeacherRole,
                           OwnedQuerysetMixin, can_access_session, role_of, is_student)
-from uuid import uuid4
+from uuid import UUID, uuid4
 from .lesson_commands import lock_state, locked_lesson, clear_state, capture_locked, end_locked
 from .pdf_access import visible_pdfs
 from .class_management import assigned_classes
@@ -977,6 +977,41 @@ def device_status(request):
     })
 
 
+class CameraClaimThrottle(AnonRateThrottle):
+    scope = 'camera_claim'
+    rate = '120/min'
+
+
+def _camera_owner(request):
+    # Separate daemon instances, including a restarted daemon, from browser tabs.
+    return 'camera:' + request.headers.get('X-Camera-Id', 'default')[:128]
+
+
+@api_view(['POST'])
+@permission_classes([AllowAny])
+@throttle_classes([CameraClaimThrottle])
+def camera_claim(request):
+    if not _device_token_ok(request):
+        return _device_forbidden()
+    with transaction.atomic():
+        session = locked_lesson(lock_state())
+        if session is None or session.status != 'capturing':
+            return Response(status=204)
+        now = timezone.now()
+        command = CaptureCommand.objects.select_for_update(skip_locked=True).filter(
+            Q(status='pending') | Q(status='processing', claim_expires_at__lte=now),
+            session=session,
+        ).order_by('created_at', 'pk').first()
+        if command is None:
+            return Response(status=204)
+        command.status = 'processing'
+        command.claimed_by = _camera_owner(request)
+        command.claimed_at = now
+        command.claim_expires_at = now + timedelta(minutes=5)
+        command.save(update_fields=['status', 'claimed_by', 'claimed_at', 'claim_expires_at'])
+        return Response({'command_id': str(command.pk), 'session_id': session.pk})
+
+
 @api_view(['POST'])
 @permission_classes([AllowAny])
 @parser_classes([MultiPartParser, FormParser])
@@ -1007,12 +1042,40 @@ def device_capture(request):
 
     try:
         with transaction.atomic():
-            capture = Capture(session=session, image=file_obj)
+            command = None
+            if 'command_id' in request.data:
+                try:
+                    command_id = UUID(str(request.data['command_id']))
+                except ValueError:
+                    return Response({'detail': 'Invalid command_id.'}, status=400)
+                current = locked_lesson(lock_state())
+                if not current or current.pk != session.pk or current.status != 'capturing':
+                    return Response({'detail': 'Armed session changed.'}, status=409)
+                command = CaptureCommand.objects.select_for_update().filter(
+                    pk=command_id, session=current,
+                ).first()
+                if command is None:
+                    return Response({'detail': 'Command not found for this session.'}, status=404)
+                if command.status == 'completed':
+                    existing = Capture.objects.filter(capture_command=command, session=current).first()
+                    if existing is None:
+                        return Response({'detail': 'Completed command has no capture.'}, status=409)
+                    if settings.OCR_UPLOAD_TRIGGER_ENABLED:
+                        ensure_capture_ocr_task(existing)
+                    return Response({'capture_id': existing.pk, 'session_id': current.pk, 'status': current.status})
+                if (command.status != 'processing' or command.claimed_by != _camera_owner(request)
+                        or not command.claim_expires_at or command.claim_expires_at <= timezone.now()):
+                    return Response({'detail': 'No active camera claim.'}, status=409)
+
+            capture = Capture(session=session, image=file_obj, capture_command=command)
             if settings.OCR_UPLOAD_TRIGGER_ENABLED:
                 capture.upload_accepted_at = timezone.now()
             capture.save()
             if settings.OCR_UPLOAD_TRIGGER_ENABLED:
                 ensure_capture_ocr_task(capture)
+            if command:
+                command.status = 'completed'
+                command.save(update_fields=['status'])
     except (DatabaseError, OSError) as exc:
         logger.error('Device Capture upload persistence failed (%s)', type(exc).__name__)
         return Response(
