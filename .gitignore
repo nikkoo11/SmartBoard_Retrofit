@@ -17,15 +17,39 @@ dist-ssr
 !.vscode/extensions.json
 .idea
 .DS_Store
+desktop.ini
 *.suo
 *.ntvs*
 *.njsproj
 *.sln
 *.sw?
-.env
-
+# Python caches and local environments
+__pycache__/
+*.pyc
+*.pyo
+.venv/
+/backend/venv/
 venv-ocrtest/
 
+.env
+/backend/camera_service.env
+/backend/.env.physical
+/backend/.env.production
+/frontend/.env.production
+
+# Local data and database backups
+/backend/db.sqlite3
+/backend/db.sqlite3-*
+/backups/
+
+# Generated OCR evaluation and experiment output
+/ocr_eval_results.csv
+/backend/ocr_eval_results.csv
+/evaluation/results/
+/ocr_out/
+/backend/ocr_out/
+/backend/scripts/ocr_out/
+cleaned_out/
 backend/scripts/output/
 
 testset/
