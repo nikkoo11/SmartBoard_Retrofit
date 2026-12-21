@@ -1,6 +1,6 @@
 <script setup>
-import { ref, onMounted, watch } from 'vue'
-import { Bell, Clock, User, CheckCircle2 } from 'lucide-vue-next'
+import { ref, onMounted, watch, nextTick } from 'vue'
+import { Bell, Clock, User, CheckCircle2, X } from 'lucide-vue-next'
 import { api } from '../services/api.js'
 
 const props = defineProps({
@@ -8,6 +8,17 @@ const props = defineProps({
 })
 
 const emit = defineEmits(['close', 'mark-all-read'])
+const closeButton = ref(null)
+let opener
+
+function closePanel() {
+  emit('close')
+  if (opener?.getClientRects().length && !opener.closest('[inert]')) {
+    opener.focus({ preventScroll: true })
+  } else {
+    document.querySelector('.sb-mobile-toggle')?.focus({ preventScroll: true })
+  }
+}
 
 const notifications = ref([])
 const loading = ref(false)
@@ -110,6 +121,8 @@ watch(
   () => props.open,
   (isOpen) => {
     if (isOpen) {
+      opener = document.activeElement
+      nextTick(() => closeButton.value?.focus({ preventScroll: true }))
       fetchNotifications()
     }
   }
@@ -117,7 +130,8 @@ watch(
 </script>
 
 <template>
-  <div v-if="open" class="notification-panel">
+  <div v-if="open" class="notification-panel" role="region" aria-label="Notifications"
+       @keydown.esc.stop="closePanel">
     <div class="notification-header">
       <h2 style="font-size:.9375rem; font-weight:600; color:var(--text); margin:0;">Notifications</h2>
       <button
@@ -128,6 +142,10 @@ watch(
       >
         <span v-if="savingAll" style="font-size:.75rem;">Marking…</span>
         <span v-else>Mark all as read</span>
+      </button>
+      <button ref="closeButton" type="button" class="btn btn-ghost btn-sm"
+              aria-label="Close notifications" @click="closePanel">
+        <X :size="18" aria-hidden="true" />
       </button>
     </div>
 
@@ -155,7 +173,7 @@ watch(
       >
         <div style="display:flex; align-items:flex-start; justify-content:space-between; gap:.5rem;">
           <div style="min-width:0; flex:1;">
-            <div style="font-size:.875rem; color:var(--text); font-weight:500; overflow:hidden; text-overflow:ellipsis; white-space:nowrap;">
+            <div style="font-size:.875rem; color:var(--text); font-weight:500; overflow-wrap:anywhere;">
               {{ n.description }}
             </div>
             <div style="display:flex; align-items:center; gap:.5rem; font-size:.75rem; color:var(--muted); margin-top:.125rem;">
@@ -196,14 +214,25 @@ watch(
 
 <style scoped>
 .notification-panel {
-  width: 100%;
-  max-width: 420px;
-  max-height: 560px;
+  position: fixed;
+  top: 1rem;
+  right: 1rem;
+  z-index: 50;
+  width: min(420px, 100% - 2rem);
+  max-height: min(560px, 100dvh - 2rem);
+  overflow: auto;
+  overscroll-behavior: contain;
+  background: var(--panel);
+  border: 1px solid var(--border);
+  border-radius: .75rem;
+  box-shadow: 0 8px 32px rgb(0 0 0 / 16%);
   display: flex;
   flex-direction: column;
 }
 .notification-header {
   display: flex;
+  flex-wrap: wrap;
+  gap: .5rem;
   align-items: center;
   justify-content: space-between;
   padding: .75rem 1rem;

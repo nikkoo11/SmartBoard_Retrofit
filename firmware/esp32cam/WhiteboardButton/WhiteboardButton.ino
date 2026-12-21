@@ -17,6 +17,11 @@
 #include <WiFi.h>
 #include <WiFiClient.h>
 #include <HTTPClient.h>
+#include <BLEDevice.h>
+#include <BLEServer.h>
+#include <BLEUtils.h>
+#include <BLE2902.h>
+#include <BLESecurity.h>
 #include <cJSON.h>  // bundled ESP32 core JSON parser
 #include <SPI.h>
 #include <Adafruit_GFX.h>
@@ -141,6 +146,678 @@ bool longPressHandled = false;
 bool deviceStatusValid = false;
 
 // =====================================================
+// 6a. BLE MOBILE CONTROLLER FOUNDATION (DISABLED EXECUTION GATE)
+// =====================================================
+// Compile-time execution gate: mobile capture/end-session execution MUST remain
+// false in M3B and cannot be enabled remotely through BLE.
+static const bool MOBILE_EXECUTION_ENABLED = false;
+
+static const char* BLE_DEVICE_NAME        = "Whiteboard-Retrofit";
+static const char* BLE_SERVICE_UUID       = "7b900001-4a7c-4e8e-9b1f-3c8a6d2e1000";
+static const char* BLE_CMD_CHAR_UUID      = "7b900002-4a7c-4e8e-9b1f-3c8a6d2e1000";
+static const char* BLE_STATUS_CHAR_UUID   = "7b900003-4a7c-4e8e-9b1f-3c8a6d2e1000";
+
+static const uint8_t  BLE_PROTO_VERSION          = 0x01;
+static const size_t   BLE_FRAME_HEADER_LEN       = 6;
+static const size_t   BLE_MAX_MSG_LEN            = 256;
+static const uint8_t  BLE_MAX_FRAG_IDX           = 31;
+static const unsigned long BLE_REASSEMBLY_TIMEOUT_MS = 3000;
+static const size_t   BLE_CMD_QUEUE_CAP          = 4;
+static const size_t   BLE_NOTIFY_QUEUE_CAP       = 8;
+static const size_t   BLE_NOTIFY_MAX_LEN         = 224;
+static const uint16_t BLE_DEFAULT_ATT_MTU        = 23;
+static const uint16_t BLE_MAX_ATT_MTU            = 517;
+static const size_t   BLE_TX_FRAME_MAX           = 244;
+static const uint16_t BLE_INVALID_CONN_ID        = 0xFFFF;
+
+struct BleMobileCmd {
+  uint32_t conn_gen;
+  uint16_t corr_id;
+  uint16_t len;
+  char payload[BLE_MAX_MSG_LEN + 1];
+};
+
+struct BleNotifyMsg {
+  uint32_t conn_gen;
+  uint16_t corr_id;
+  uint16_t len;
+  char json[BLE_NOTIFY_MAX_LEN];
+};
+
+static portMUX_TYPE bleMux = portMUX_INITIALIZER_UNLOCKED;
+
+static BLEServer*         pBleServer     = nullptr;
+static BLECharacteristic* pBleCmdChar    = nullptr;
+static BLECharacteristic* pBleStatusChar = nullptr;
+static BLE2902*           pBle2902       = nullptr;
+
+static volatile bool     bleConnected         = false;
+static volatile bool     bleNeedRestartAdv    = false;
+static volatile uint16_t blePeerMtu           = BLE_DEFAULT_ATT_MTU;
+static uint16_t          bleActiveConnId      = BLE_INVALID_CONN_ID;
+static uint32_t          bleConnGen           = 0;
+
+// Bounded fragment reassembly state (owned by bleMux)
+static bool          bleReasmActive    = false;
+static uint32_t      bleReasmConnGen   = 0;
+static uint16_t      bleReasmCorrId    = 0;
+static uint16_t      bleReasmTotalLen  = 0;
+static uint16_t      bleReasmOffset    = 0;
+static uint8_t       bleReasmNextFrag  = 0;
+static unsigned long bleReasmStartedAt = 0;
+static char          bleReasmBuf[BLE_MAX_MSG_LEN + 1];
+
+// Bounded command & notify ring queues (owned by bleMux)
+static BleMobileCmd bleCmdQueue[BLE_CMD_QUEUE_CAP];
+static size_t       bleCmdHead  = 0;
+static size_t       bleCmdTail  = 0;
+static size_t       bleCmdCount = 0;
+
+static BleNotifyMsg bleNotifyQueue[BLE_NOTIFY_QUEUE_CAP];
+static size_t       bleNotifyHead         = 0;
+static size_t       bleNotifyTail         = 0;
+static size_t       bleNotifyCount        = 0;
+static uint32_t     bleNotifyDropCount    = 0;
+static bool         bleNotifyOverflowFlag = false;
+
+// Bounded outgoing fragmented notification state (owned by bleMux)
+static bool         bleTxActive  = false;
+static BleNotifyMsg bleTxMsg;
+static uint16_t     bleTxOffset  = 0;
+static uint8_t      bleTxFragIdx = 0;
+static uint16_t     bleTxMtu     = BLE_DEFAULT_ATT_MTU;
+
+static void secureZero(void* ptr, size_t len) {
+  volatile uint8_t* p = (volatile uint8_t*)ptr;
+  while (len--) {
+    *p++ = 0;
+  }
+}
+
+static void resetReassemblyLocked() {
+  bleReasmActive    = false;
+  bleReasmConnGen   = 0;
+  bleReasmCorrId    = 0;
+  bleReasmTotalLen  = 0;
+  bleReasmOffset    = 0;
+  bleReasmNextFrag  = 0;
+  bleReasmStartedAt = 0;
+  secureZero(bleReasmBuf, sizeof(bleReasmBuf));
+}
+
+static void resetCmdQueueLocked() {
+  bleCmdHead  = 0;
+  bleCmdTail  = 0;
+  bleCmdCount = 0;
+  secureZero(bleCmdQueue, sizeof(bleCmdQueue));
+}
+
+static void resetOutgoingLocked() {
+  bleNotifyHead  = 0;
+  bleNotifyTail  = 0;
+  bleNotifyCount = 0;
+  secureZero(bleNotifyQueue, sizeof(bleNotifyQueue));
+  bleTxActive  = false;
+  bleTxOffset  = 0;
+  bleTxFragIdx = 0;
+  bleTxMtu     = BLE_DEFAULT_ATT_MTU;
+  secureZero(&bleTxMsg, sizeof(bleTxMsg));
+}
+
+static bool enqueueBleNotifyLocked(uint32_t connGen, uint16_t corrId, const char* msg) {
+  if (!bleConnected || connGen == 0 || connGen != bleConnGen || !msg) {
+    return false;
+  }
+  if (bleNotifyCount >= BLE_NOTIFY_QUEUE_CAP) {
+    bleNotifyDropCount++;
+    bleNotifyOverflowFlag = true;
+    return false;
+  }
+  size_t msgLen = strnlen(msg, BLE_NOTIFY_MAX_LEN - 1);
+  if (msgLen == 0) {
+    return false;
+  }
+  BleNotifyMsg& slot = bleNotifyQueue[bleNotifyTail];
+  slot.conn_gen = connGen;
+  slot.corr_id  = corrId;
+  slot.len      = (uint16_t)msgLen;
+  memcpy(slot.json, msg, msgLen);
+  slot.json[msgLen] = '\0';
+  bleNotifyTail = (bleNotifyTail + 1) % BLE_NOTIFY_QUEUE_CAP;
+  bleNotifyCount++;
+  return true;
+}
+
+static void enqueueBleNotify(uint32_t connGen, uint16_t corrId, const char* msg) {
+  portENTER_CRITICAL(&bleMux);
+  enqueueBleNotifyLocked(connGen, corrId, msg);
+  portEXIT_CRITICAL(&bleMux);
+}
+
+static void formatBleAck(char* out, size_t outSize, uint16_t corrId,
+                         const char* kind, const char* status,
+                         int code, const char* detail) {
+  snprintf(out, outSize,
+           "{\"v\":1,\"corr\":%u,\"kind\":\"%s\",\"status\":\"%s\",\"code\":%d,\"detail\":\"%s\"}",
+           (unsigned)corrId, kind, status, code, detail);
+}
+
+class WhiteboardBleServerCallbacks : public BLEServerCallbacks {
+  void onConnect(BLEServer* pServer, esp_ble_gatts_cb_param_t* param) override {
+    uint16_t connId = param ? param->connect.conn_id : 0;
+    bool rejected = false;
+    uint32_t newGen = 0;
+
+    portENTER_CRITICAL(&bleMux);
+    if (bleConnected) {
+      rejected = true;
+    } else {
+      bleConnected      = true;
+      bleActiveConnId   = connId;
+      bleConnGen++;
+      if (bleConnGen == 0) bleConnGen = 1;
+      newGen            = bleConnGen;
+      blePeerMtu        = BLE_DEFAULT_ATT_MTU;
+      bleNeedRestartAdv = false;
+      resetReassemblyLocked();
+      resetCmdQueueLocked();
+      resetOutgoingLocked();
+    }
+    portEXIT_CRITICAL(&bleMux);
+
+    if (rejected) {
+      if (pServer && param) {
+        pServer->disconnect(connId);
+      }
+      Serial.printf("[BLE] Rejected extra peer conn_id=%u (single controller policy).\n", (unsigned)connId);
+      return;
+    }
+
+    if (pBle2902) {
+      pBle2902->setNotifications(false);
+    }
+    Serial.printf("[BLE] Client connected (conn_id=%u, gen=%lu, ATT MTU=23 default).\n",
+                  (unsigned)connId, (unsigned long)newGen);
+  }
+
+  void onDisconnect(BLEServer* pServer, esp_ble_gatts_cb_param_t* param) override {
+    (void)pServer;
+    uint16_t connId = param ? param->disconnect.conn_id : BLE_INVALID_CONN_ID;
+    bool wasActive = false;
+
+    portENTER_CRITICAL(&bleMux);
+    if (bleConnected && param && connId == bleActiveConnId) {
+      wasActive         = true;
+      bleConnected      = false;
+      bleActiveConnId   = BLE_INVALID_CONN_ID;
+      bleConnGen++;
+      if (bleConnGen == 0) bleConnGen = 1;
+      blePeerMtu        = BLE_DEFAULT_ATT_MTU;
+      bleNeedRestartAdv = true;
+      resetReassemblyLocked();
+      resetCmdQueueLocked();
+      resetOutgoingLocked();
+    }
+    portEXIT_CRITICAL(&bleMux);
+
+    if (wasActive) {
+      if (pBle2902) {
+        pBle2902->setNotifications(false);
+      }
+      Serial.printf("[BLE] Active client disconnected (conn_id=%u); state cleared.\n", (unsigned)connId);
+    } else {
+      Serial.printf("[BLE] Ignored disconnect for non-active conn_id=%u.\n", (unsigned)connId);
+    }
+  }
+
+  void onMtuChanged(BLEServer* pServer, esp_ble_gatts_cb_param_t* param) override {
+    (void)pServer;
+    if (!param) return;
+    uint16_t connId = param->mtu.conn_id;
+    uint16_t mtu = (param->mtu.mtu >= BLE_DEFAULT_ATT_MTU)
+                     ? param->mtu.mtu
+                     : BLE_DEFAULT_ATT_MTU;
+    if (mtu > BLE_MAX_ATT_MTU) mtu = BLE_MAX_ATT_MTU;
+    bool updated = false;
+
+    portENTER_CRITICAL(&bleMux);
+    if (bleConnected && connId == bleActiveConnId) {
+      blePeerMtu = mtu;
+      updated = true;
+    }
+    portEXIT_CRITICAL(&bleMux);
+
+    if (updated) {
+      Serial.printf("[BLE] Negotiated ATT MTU: %u (conn_id=%u)\n", (unsigned)mtu, (unsigned)connId);
+    }
+  }
+};
+
+class WhiteboardBleCmdCallbacks : public BLECharacteristicCallbacks {
+  void onWrite(BLECharacteristic* pChar, esp_ble_gatts_cb_param_t* param) override {
+    if (!param) return;
+    uint16_t writeConnId = param->write.conn_id;
+    uint32_t connGen = 0;
+    bool activeConn = false;
+
+    portENTER_CRITICAL(&bleMux);
+    if (bleConnected && writeConnId == bleActiveConnId) {
+      activeConn = true;
+      connGen = bleConnGen;
+    }
+    portEXIT_CRITICAL(&bleMux);
+
+    if (!activeConn) {
+      return;
+    }
+
+    uint8_t* data = pChar->getData();
+    size_t len = pChar->getLength();
+    char ack[BLE_NOTIFY_MAX_LEN];
+
+    if (!data || len < BLE_FRAME_HEADER_LEN + 1) {
+      formatBleAck(ack, sizeof(ack), 0, "transport", "bad_frame", 400, "Frame too short");
+      enqueueBleNotify(connGen, 0, ack);
+      return;
+    }
+
+    uint8_t  ver      = data[0];
+    uint16_t corrId   = ((uint16_t)data[1] << 8) | (uint16_t)data[2];
+    uint8_t  fragIdx  = data[3];
+    uint16_t totalLen = ((uint16_t)data[4] << 8) | (uint16_t)data[5];
+    size_t   chunkLen = len - BLE_FRAME_HEADER_LEN;
+
+    if (ver != BLE_PROTO_VERSION) {
+      formatBleAck(ack, sizeof(ack), corrId, "transport", "unsupported_version", 400, "Unsupported version");
+      enqueueBleNotify(connGen, corrId, ack);
+      return;
+    }
+    if (corrId == 0 || fragIdx > BLE_MAX_FRAG_IDX || totalLen == 0 || totalLen > BLE_MAX_MSG_LEN) {
+      formatBleAck(ack, sizeof(ack), corrId, "transport", "bad_frame", 400, "Invalid header bounds");
+      enqueueBleNotify(connGen, corrId, ack);
+      return;
+    }
+
+    portENTER_CRITICAL(&bleMux);
+    if (!bleConnected || connGen != bleConnGen) {
+      portEXIT_CRITICAL(&bleMux);
+      return;
+    }
+    unsigned long now = millis();
+    if (bleReasmActive && (now - bleReasmStartedAt > BLE_REASSEMBLY_TIMEOUT_MS)) {
+      resetReassemblyLocked();
+    }
+
+    if (fragIdx == 0) {
+      resetReassemblyLocked();
+      bleReasmActive    = true;
+      bleReasmConnGen   = connGen;
+      bleReasmCorrId    = corrId;
+      bleReasmTotalLen  = totalLen;
+      bleReasmOffset    = 0;
+      bleReasmNextFrag  = 0;
+      bleReasmStartedAt = now;
+    }
+
+    if (!bleReasmActive || bleReasmConnGen != connGen || corrId != bleReasmCorrId ||
+        totalLen != bleReasmTotalLen || fragIdx != bleReasmNextFrag ||
+        (bleReasmOffset + chunkLen) > bleReasmTotalLen) {
+      resetReassemblyLocked();
+      formatBleAck(ack, sizeof(ack), corrId, "transport", "bad_frame", 400, "Fragment sequence/length error");
+      enqueueBleNotifyLocked(connGen, corrId, ack);
+      portEXIT_CRITICAL(&bleMux);
+      return;
+    }
+
+    memcpy(bleReasmBuf + bleReasmOffset, data + BLE_FRAME_HEADER_LEN, chunkLen);
+    bleReasmOffset += (uint16_t)chunkLen;
+    bleReasmNextFrag++;
+
+    if (bleReasmOffset == bleReasmTotalLen) {
+      bleReasmBuf[bleReasmTotalLen] = '\0';
+      if (bleCmdCount >= BLE_CMD_QUEUE_CAP) {
+        resetReassemblyLocked();
+        formatBleAck(ack, sizeof(ack), corrId, "transport", "overflow", 429, "Command queue full");
+        enqueueBleNotifyLocked(connGen, corrId, ack);
+      } else {
+        BleMobileCmd& slot = bleCmdQueue[bleCmdTail];
+        slot.conn_gen = connGen;
+        slot.corr_id  = corrId;
+        slot.len      = bleReasmTotalLen;
+        memcpy(slot.payload, bleReasmBuf, bleReasmTotalLen + 1);
+        bleCmdTail = (bleCmdTail + 1) % BLE_CMD_QUEUE_CAP;
+        bleCmdCount++;
+        resetReassemblyLocked();
+        formatBleAck(ack, sizeof(ack), corrId, "transport", "queued", 202, "Command queued");
+        enqueueBleNotifyLocked(connGen, corrId, ack);
+      }
+    }
+    portEXIT_CRITICAL(&bleMux);
+  }
+};
+
+static void initBleController() {
+  BLEDevice::init(BLE_DEVICE_NAME);
+  BLEDevice::setMTU(247);
+  BLEDevice::setEncryptionLevel(ESP_BLE_SEC_ENCRYPT);
+
+  BLESecurity* pSecurity = new BLESecurity();
+  pSecurity->setAuthenticationMode(ESP_LE_AUTH_REQ_SC_BOND);
+  pSecurity->setCapability(ESP_IO_CAP_NONE);
+  pSecurity->setInitEncryptionKey(ESP_BLE_ENC_KEY_MASK | ESP_BLE_ID_KEY_MASK);
+  pSecurity->setRespEncryptionKey(ESP_BLE_ENC_KEY_MASK | ESP_BLE_ID_KEY_MASK);
+
+  pBleServer = BLEDevice::createServer();
+  pBleServer->setCallbacks(new WhiteboardBleServerCallbacks());
+
+  BLEService* pService = pBleServer->createService(BLE_SERVICE_UUID);
+
+  pBleCmdChar = pService->createCharacteristic(
+      BLE_CMD_CHAR_UUID,
+      BLECharacteristic::PROPERTY_WRITE);
+  pBleCmdChar->setAccessPermissions(ESP_GATT_PERM_WRITE_ENCRYPTED);
+  pBleCmdChar->setCallbacks(new WhiteboardBleCmdCallbacks());
+
+  pBleStatusChar = pService->createCharacteristic(
+      BLE_STATUS_CHAR_UUID,
+      BLECharacteristic::PROPERTY_READ | BLECharacteristic::PROPERTY_NOTIFY);
+  pBleStatusChar->setAccessPermissions(ESP_GATT_PERM_READ_ENCRYPTED);
+  pBle2902 = new BLE2902();
+  pBleStatusChar->addDescriptor(pBle2902);
+  pBleStatusChar->setValue("{\"v\":1,\"kind\":\"diagnostic\",\"mobile_enabled\":false}");
+
+  pService->start();
+
+  BLEAdvertising* pAdv = BLEDevice::getAdvertising();
+  pAdv->addServiceUUID(BLE_SERVICE_UUID);
+  pAdv->setScanResponse(true);
+  pAdv->setMinPreferred(0x06);
+  pAdv->setMaxPreferred(0x12);
+  BLEDevice::startAdvertising();
+  Serial.println("[BLE] Whiteboard Retrofit GATT service advertising.");
+}
+
+static bool hasDuplicateJsonKeys(const cJSON* obj) {
+  for (const cJSON* a = obj ? obj->child : nullptr; a != nullptr; a = a->next) {
+    if (!a->string) continue;
+    for (const cJSON* b = a->next; b != nullptr; b = b->next) {
+      if (b->string && strcmp(a->string, b->string) == 0) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+static bool isValidTicketFormat(const char* s) {
+  if (!s || strlen(s) != 43) return false;
+  for (size_t i = 0; i < 43; i++) {
+    char c = s[i];
+    bool ok = (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') ||
+              (c >= '0' && c <= '9') || c == '_' || c == '-';
+    if (!ok) return false;
+  }
+  return true;
+}
+
+static bool isValidUuidFormat(const char* s) {
+  if (!s || strlen(s) != 36) return false;
+  for (size_t i = 0; i < 36; i++) {
+    if (i == 8 || i == 13 || i == 18 || i == 23) {
+      if (s[i] != '-') return false;
+    } else {
+      char c = s[i];
+      bool hex = (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F');
+      if (!hex) return false;
+    }
+  }
+  return true;
+}
+
+/*
+ * Future M3C/M4 HTTPS Redemption Interface (not invoked while MOBILE_EXECUTION_ENABLED == false):
+ *   Endpoint : POST https://<DJANGO_HOST>:<DJANGO_HTTPS_PORT>/api/controller/redeem/
+ *   Headers  : Authorization: Board <BOARD_CREDENTIAL>  (separate from DEVICE_TOKEN)
+ *              Content-Type: application/json
+ *   Body     : {"lesson_id": <int>, "arm_generation": "<uuid>", "action": "capture"|"end", "ticket": "<43-char>"}
+ *   Security : NetworkClientSecure with setCACert(ROOT_CA_PEM), hostname/SAN verification,
+ *              valid NTP clock, bounded connect/read timeouts, 10-min receipt replay handling.
+ *              NEVER use setInsecure() or plain HTTP fallback.
+ */
+static void handleValidatedMobileCommand(uint32_t connGen, uint16_t corrId, const char* action,
+                                         int lessonIdVal, const char* armGen,
+                                         const char* ticket) {
+  (void)lessonIdVal;
+  (void)armGen;
+  (void)ticket;
+  char ack[BLE_NOTIFY_MAX_LEN];
+  if (!MOBILE_EXECUTION_ENABLED) {
+    formatBleAck(ack, sizeof(ack), corrId, "exec", "disabled", 403,
+                 "Mobile lesson execution is disabled");
+    enqueueBleNotify(connGen, corrId, ack);
+    Serial.printf("[BLE] Rejected '%s' (corr=%u): mobile execution disabled.\n", action, (unsigned)corrId);
+    return;
+  }
+}
+
+static bool isCurrentBleGen(uint32_t connGen) {
+  bool ok = false;
+  portENTER_CRITICAL(&bleMux);
+  ok = (bleConnected && connGen != 0 && connGen == bleConnGen);
+  portEXIT_CRITICAL(&bleMux);
+  return ok;
+}
+
+static void processMobileCommand(BleMobileCmd& cmd) {
+  if (!isCurrentBleGen(cmd.conn_gen)) {
+    return;
+  }
+  char ack[BLE_NOTIFY_MAX_LEN];
+  cJSON* root = cJSON_ParseWithLength(cmd.payload, cmd.len);
+  if (!root || !cJSON_IsObject(root) || hasDuplicateJsonKeys(root)) {
+    cJSON_Delete(root);
+    formatBleAck(ack, sizeof(ack), cmd.corr_id, "exec", "invalid", 400, "Malformed or duplicate JSON");
+    enqueueBleNotify(cmd.conn_gen, cmd.corr_id, ack);
+    return;
+  }
+
+  const cJSON* actionItem = cJSON_GetObjectItemCaseSensitive(root, "action");
+  if (!cJSON_IsString(actionItem) || !actionItem->valuestring) {
+    cJSON_Delete(root);
+    formatBleAck(ack, sizeof(ack), cmd.corr_id, "exec", "invalid", 400, "Missing action");
+    enqueueBleNotify(cmd.conn_gen, cmd.corr_id, ack);
+    return;
+  }
+
+  const char* action = actionItem->valuestring;
+  if (strcmp(action, "ping") == 0) {
+    snprintf(ack, sizeof(ack),
+             "{\"v\":1,\"corr\":%u,\"kind\":\"diagnostic\",\"status\":\"pong\",\"mobile_enabled\":false,\"wifi\":%s,\"server\":%s,\"screen\":%d}",
+             (unsigned)cmd.corr_id,
+             wifiConnected ? "true" : "false",
+             serverReachable ? "true" : "false",
+             (int)currentScreen);
+    cJSON_Delete(root);
+    enqueueBleNotify(cmd.conn_gen, cmd.corr_id, ack);
+    return;
+  }
+
+  if (strcmp(action, "capture") != 0 && strcmp(action, "end") != 0) {
+    cJSON_Delete(root);
+    formatBleAck(ack, sizeof(ack), cmd.corr_id, "exec", "invalid", 400, "Unsupported action");
+    enqueueBleNotify(cmd.conn_gen, cmd.corr_id, ack);
+    return;
+  }
+
+  const cJSON* lessonItem = cJSON_GetObjectItemCaseSensitive(root, "lesson_id");
+  const cJSON* genItem    = cJSON_GetObjectItemCaseSensitive(root, "arm_generation");
+  const cJSON* ticketItem = cJSON_GetObjectItemCaseSensitive(root, "ticket");
+
+  bool validLesson = cJSON_IsNumber(lessonItem) && lessonItem->valueint > 0 &&
+                     lessonItem->valuedouble == (double)lessonItem->valueint;
+  bool validGen    = cJSON_IsString(genItem) && isValidUuidFormat(genItem->valuestring);
+  bool validTicket = cJSON_IsString(ticketItem) && isValidTicketFormat(ticketItem->valuestring);
+
+  if (!validLesson || !validGen || !validTicket) {
+    if (cJSON_IsString(ticketItem) && ticketItem->valuestring) {
+      secureZero(ticketItem->valuestring, strlen(ticketItem->valuestring));
+    }
+    cJSON_Delete(root);
+    formatBleAck(ack, sizeof(ack), cmd.corr_id, "exec", "invalid", 400, "Invalid command fields");
+    enqueueBleNotify(cmd.conn_gen, cmd.corr_id, ack);
+    return;
+  }
+
+  handleValidatedMobileCommand(cmd.conn_gen, cmd.corr_id, action, lessonItem->valueint,
+                               genItem->valuestring, ticketItem->valuestring);
+
+  secureZero(ticketItem->valuestring, strlen(ticketItem->valuestring));
+  cJSON_Delete(root);
+}
+
+static void maintainBle() {
+  // Expire stale fragment reassembly even if no new fragments arrive
+  bool overflowLogged = false;
+  uint32_t totalDrops = 0;
+  portENTER_CRITICAL(&bleMux);
+  if (bleReasmActive && (millis() - bleReasmStartedAt > BLE_REASSEMBLY_TIMEOUT_MS)) {
+    uint32_t timedOutGen  = bleReasmConnGen;
+    uint16_t timedOutCorr = bleReasmCorrId;
+    resetReassemblyLocked();
+    char ack[BLE_NOTIFY_MAX_LEN];
+    formatBleAck(ack, sizeof(ack), timedOutCorr, "transport", "timeout", 408, "Reassembly timeout");
+    enqueueBleNotifyLocked(timedOutGen, timedOutCorr, ack);
+  }
+  if (bleNotifyOverflowFlag) {
+    bleNotifyOverflowFlag = false;
+    overflowLogged = true;
+    totalDrops = bleNotifyDropCount;
+  }
+  portEXIT_CRITICAL(&bleMux);
+  if (overflowLogged) {
+    Serial.printf("[BLE] Notify queue full; dropped response(s), total_drops=%lu\n",
+                  (unsigned long)totalDrops);
+  }
+
+  // Drain at most one queued mobile command per loop iteration
+  BleMobileCmd cmd;
+  bool hasCmd = false;
+  portENTER_CRITICAL(&bleMux);
+  if (bleCmdCount > 0) {
+    cmd = bleCmdQueue[bleCmdHead];
+    secureZero(&bleCmdQueue[bleCmdHead], sizeof(BleMobileCmd));
+    bleCmdHead = (bleCmdHead + 1) % BLE_CMD_QUEUE_CAP;
+    bleCmdCount--;
+    hasCmd = (bleConnected && cmd.conn_gen != 0 && cmd.conn_gen == bleConnGen);
+  }
+  portEXIT_CRITICAL(&bleMux);
+
+  if (hasCmd) {
+    processMobileCommand(cmd);
+  }
+  secureZero(&cmd, sizeof(cmd));
+
+  // Send at most one framed notification fragment per loop iteration,
+  // targeted directly to the verified active conn_id before advertising restarts.
+  if (pBleServer && pBleStatusChar && pBle2902 && pBle2902->getNotifications()) {
+    uint8_t frame[BLE_TX_FRAME_MAX];
+    size_t frameLen = 0;
+    uint16_t targetConnId = BLE_INVALID_CONN_ID;
+    bool abortedMtu = false;
+    uint16_t abortedCorr = 0;
+
+    portENTER_CRITICAL(&bleMux);
+    if (bleConnected && bleActiveConnId != BLE_INVALID_CONN_ID && bleConnGen != 0) {
+      if (!bleTxActive && bleNotifyCount > 0) {
+        bleTxMsg = bleNotifyQueue[bleNotifyHead];
+        secureZero(&bleNotifyQueue[bleNotifyHead], sizeof(BleNotifyMsg));
+        bleNotifyHead = (bleNotifyHead + 1) % BLE_NOTIFY_QUEUE_CAP;
+        bleNotifyCount--;
+        if (bleTxMsg.conn_gen == bleConnGen) {
+          bleTxActive  = true;
+          bleTxOffset  = 0;
+          bleTxFragIdx = 0;
+          bleTxMtu     = blePeerMtu;
+        } else {
+          secureZero(&bleTxMsg, sizeof(bleTxMsg));
+        }
+      }
+
+      if (bleTxActive) {
+        if (bleTxMsg.conn_gen != bleConnGen) {
+          bleTxActive = false;
+          bleTxOffset = 0;
+          bleTxFragIdx = 0;
+          secureZero(&bleTxMsg, sizeof(bleTxMsg));
+        } else if (blePeerMtu != bleTxMtu) {
+          abortedMtu = true;
+          abortedCorr = bleTxMsg.corr_id;
+          bleTxActive = false;
+          bleTxOffset = 0;
+          bleTxFragIdx = 0;
+          secureZero(&bleTxMsg, sizeof(bleTxMsg));
+        } else {
+          size_t maxAttPayload = (bleTxMtu > 3) ? (size_t)(bleTxMtu - 3) : 0;
+          if (maxAttPayload > BLE_TX_FRAME_MAX) maxAttPayload = BLE_TX_FRAME_MAX;
+          size_t maxData = (maxAttPayload > BLE_FRAME_HEADER_LEN)
+                             ? (maxAttPayload - BLE_FRAME_HEADER_LEN)
+                             : 0;
+          if (maxData == 0 || bleTxOffset >= bleTxMsg.len || bleTxFragIdx > BLE_MAX_FRAG_IDX) {
+            bleTxActive = false;
+            secureZero(&bleTxMsg, sizeof(bleTxMsg));
+          } else {
+            size_t rem = bleTxMsg.len - bleTxOffset;
+            size_t chunk = (rem < maxData) ? rem : maxData;
+            frame[0] = BLE_PROTO_VERSION;
+            frame[1] = (uint8_t)((bleTxMsg.corr_id >> 8) & 0xFF);
+            frame[2] = (uint8_t)(bleTxMsg.corr_id & 0xFF);
+            frame[3] = bleTxFragIdx;
+            frame[4] = (uint8_t)((bleTxMsg.len >> 8) & 0xFF);
+            frame[5] = (uint8_t)(bleTxMsg.len & 0xFF);
+            memcpy(frame + BLE_FRAME_HEADER_LEN, bleTxMsg.json + bleTxOffset, chunk);
+            frameLen = BLE_FRAME_HEADER_LEN + chunk;
+            targetConnId = bleActiveConnId;
+            bleTxOffset += (uint16_t)chunk;
+            bleTxFragIdx++;
+            if (bleTxOffset >= bleTxMsg.len) {
+              bleTxActive = false;
+              bleTxOffset = 0;
+              bleTxFragIdx = 0;
+              secureZero(&bleTxMsg, sizeof(bleTxMsg));
+            }
+          }
+        }
+      }
+    }
+    portEXIT_CRITICAL(&bleMux);
+
+    if (abortedMtu) {
+      Serial.printf("[BLE] Aborted fragmented notify (corr=%u): MTU changed mid-response.\n",
+                    (unsigned)abortedCorr);
+    } else if (frameLen > 0 && targetConnId != BLE_INVALID_CONN_ID) {
+      // Advertising is only restarted below after notify() completes, so no
+      // new peer can connect between releasing bleMux and pBleStatusChar->notify().
+      pBleStatusChar->setValue(frame, frameLen);
+      pBleStatusChar->notify();
+    }
+  }
+
+  // Restart advertising ONLY after any active command/notify work on this loop
+  // iteration has completed, preventing a new peer from racing with a send.
+  bool doRestartAdv = false;
+  portENTER_CRITICAL(&bleMux);
+  if (bleNeedRestartAdv && !bleConnected) {
+    bleNeedRestartAdv = false;
+    doRestartAdv = true;
+  }
+  portEXIT_CRITICAL(&bleMux);
+  if (doRestartAdv) {
+    BLEDevice::startAdvertising();
+    Serial.println("[BLE] Advertising restarted.");
+  }
+}
+
+// =====================================================
 // 6b. WI-FI CONNECTION STATE MACHINE (non-blocking, event-driven)
 // =====================================================
 
@@ -216,21 +893,9 @@ static void switchDjangoHost() {
 }
 
 static void applyIpConfigForActiveWifi() {
-  if (activeWifiIndex == 1 && hasFallbackWifi()) {
-    // Fallback network (e.g., 192.168.68.x subnet): use DHCP so IP and gateway match.
-    WiFi.config(INADDR_NONE, INADDR_NONE, INADDR_NONE);
-    Serial.println("[WiFi] Using DHCP for fallback network.");
-  } else {
-    // Primary network (192.168.0.x subnet): static IP for ESP32.
-    IPAddress local_IP(192, 168, 0, 103);
-    IPAddress gateway(192, 168, 0, 1);
-    IPAddress subnet(255, 255, 255, 0);
-    IPAddress primaryDNS(192, 168, 0, 1);
-    if (WiFi.config(local_IP, gateway, subnet, primaryDNS)) {
-      Serial.println("[WiFi] Static IP configured: 192.168.0.103 (gateway 192.168.0.1).");
-    } else {
-      Serial.println("[WiFi] ERROR: Static IP configuration failed.");
-    }
+  // Use the connected network's subnet and gateway on both Wi-Fi networks.
+  if (!WiFi.config(INADDR_NONE, INADDR_NONE, INADDR_NONE)) {
+    Serial.println("[WiFi] DHCP configuration failed.");
   }
 }
 
@@ -898,6 +1563,7 @@ void setup() {
 
   scanWifiNetworks();
   wifiBeginAttempt();
+  initBleController();
 
   Serial.println("Firmware setup completed.");
 }
@@ -908,6 +1574,7 @@ void setup() {
 
 void loop() {
   maintainWiFi();
+  maintainBle();
 
   if (!wifiConnected) {
     deviceStatusValid = false;

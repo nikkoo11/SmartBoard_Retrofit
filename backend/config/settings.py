@@ -105,6 +105,12 @@ MIDDLEWARE = [
     'django.middleware.clickjacking.XFrameOptionsMiddleware',
 ]
 
+# Only the physical deployment shares the Windows login ledger. Do not
+# import mobile signing material in the website process.
+if os.environ.get('DJANGO_SETTINGS_MODULE') == 'smartboard_physical_settings':
+    LOGIN_LIMIT_DIRECTORY = Path(os.environ['LOCALAPPDATA']) / 'SmartBoardPhysical' / 'BT33C'
+    MIDDLEWARE.insert(0, 'apps.core.mobile_session.LegacyBoundary')
+
 ROOT_URLCONF = 'config.urls'
 
 TEMPLATES = [{

@@ -20,7 +20,6 @@ from django.core.files.base import ContentFile
 from django.conf import settings
 from django.utils import timezone
 from django.contrib.auth import (
-    authenticate, check_password_with_timing_attack_mitigation, get_user_model,
     login as django_login, logout as django_logout,
 )
 from django.contrib.auth.password_validation import validate_password
@@ -1547,18 +1546,8 @@ def auth_login(request):
         return Response({'detail': 'Username and password are required.'},
                         status=status.HTTP_400_BAD_REQUEST)
 
-    # A single-table OR returns each account once, even when both fields match.
-    candidates = list(get_user_model().objects.filter(
-        Q(username=username) | Q(email__iexact=username)
-    ).values_list('pk', 'username')[:2])
-    user = None
-    if len(candidates) == 1:
-        account_id, canonical_username = candidates[0]
-        user = authenticate(request, username=canonical_username, password=password)
-        if user is not None and user.pk != account_id:
-            user = None
-    else:
-        check_password_with_timing_attack_mitigation(None, password)
+    from .auth_credentials import check_credentials
+    user = check_credentials(request, username, password)
     if user is None:
         # Generic message: do not reveal whether the username exists.
         return Response({'detail': 'Invalid credentials.'},
