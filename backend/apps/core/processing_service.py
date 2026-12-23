@@ -249,6 +249,8 @@ def process_session_automatically(session_id):
     except LessonSession.DoesNotExist:
         raise SessionProcessingError('Session not found', stage='init')
     
+    if session.status == 'cancelled':
+        raise SessionProcessingError('Cannot process a cancelled lesson.', stage='init')
     if session.processing_status == 'completed' or session.pdf_generated or session.status == 'finalized':
         logger.info('Session %s already processed', session_id)
         return {'status': 'already_completed'}
@@ -274,13 +276,16 @@ def process_session_automatically(session_id):
     if session.processing_status in ('cleaning', 'ocr', 'pdf', 'email'):
         raise SessionProcessingError('Processing already in progress', stage=session.processing_status)
     
-    session.processing_status = 'pending'
-    session.processing_error = ''
-    session.processing_started_at = timezone.now()
-    session.retry_count = 0
-    session.save(update_fields=['processing_status', 'processing_error', 'processing_started_at', 'retry_count'])
-    
-    task = _get_or_create_task(session)
+    with transaction.atomic():
+        session = LessonSession.objects.select_for_update().get(pk=session_id)
+        if session.status == 'cancelled':
+            raise SessionProcessingError('Cannot process a cancelled lesson.', stage='init')
+        session.processing_status = 'pending'
+        session.processing_error = ''
+        session.processing_started_at = timezone.now()
+        session.retry_count = 0
+        session.save(update_fields=['processing_status', 'processing_error', 'processing_started_at', 'retry_count'])
+        task = _get_or_create_task(session)
 
     try:
         _update_task_progress(task, 'cleaning', 0, '')
@@ -326,13 +331,16 @@ def process_session_automatically(session_id):
         return {'status': 'failed', 'error': str(exc)}
 
 
+@transaction.atomic
 def retry_session_processing(session_id):
     """Retry processing for a failed session (enqueues background task)."""
     try:
-        session = LessonSession.objects.get(pk=session_id)
+        session = LessonSession.objects.select_for_update().get(pk=session_id)
     except LessonSession.DoesNotExist:
         raise SessionProcessingError('Session not found', stage='init')
     
+    if session.status == 'cancelled':
+        raise SessionProcessingError('Cannot retry a cancelled lesson.', stage='init')
     if session.processing_status != 'failed':
         raise SessionProcessingError('Can only retry failed sessions', stage=session.processing_status)
     

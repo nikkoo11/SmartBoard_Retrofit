@@ -135,7 +135,7 @@ async function loadAllSessions() {
       else break
     } catch { break }
   }
-  sessions.value = all; loadingSessions.value = false
+  sessions.value = all.filter(s => s.status !== 'cancelled'); loadingSessions.value = false
 }
 
 async function fetchSessionObj(id) {

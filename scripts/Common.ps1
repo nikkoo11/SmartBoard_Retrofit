@@ -29,6 +29,7 @@ try:
         token=bool(s.DEVICE_TOKEN.strip()) and s.DEVICE_TOKEN==s.DEVICE_TOKEN.strip(),
         gemini=bool(os.getenv('GEMINI_API_KEY','').strip()),
         camera=nums[0]>=0 and min(nums[1:])>0 and nums[-1]<=100 and math.isfinite(poll) and poll>0,
+        localDB=db.get("HOST") in ("localhost","127.0.0.1","::1") and str(db.get("PORT"))=="5432",
         hosts=s.ALLOWED_HOSTS, modules=all(importlib.util.find_spec(m) for m in
         ['django','rest_framework','cv2','httpx','google.genai','pytesseract']))))
 except Exception:
@@ -46,7 +47,7 @@ function Get-WhiteboardListeners {
     $lines = & netstat.exe -ano
     if ($LASTEXITCODE -ne 0) { throw 'Cannot inspect TCP listeners.' }
     foreach ($line in $lines) {
-        if ($line -match '^\s*TCP\s+(\S+):(8000|5173)\s+\S+:0\s+\S+\s+(\d+)\s*$') {
+        if ($line -match '^\s*TCP\s+(\S+):(8000|5173|8443)\s+\S+:0\s+\S+\s+(\d+)\s*$') {
             [pscustomobject]@{ Address=$Matches[1]; Port=[int]$Matches[2]; Owner=[int]$Matches[3] }
         }
     }
@@ -108,7 +109,7 @@ function Get-StartupBlockers($Components) {
     }
 }
 
-function Start-PhysicalComponent([string]$Name) {
+function Get-PhysicalLaunch([string]$Name) {
     $exe = $Python
     $dir = $Backend
     switch ($Name) {
@@ -124,9 +125,15 @@ function Start-PhysicalComponent([string]$Name) {
             $dir = $Frontend
             $arguments = """$Vite"" --host localhost --port 5173 --strictPort"
         }
+        Mobile { $arguments = "-B ""$Backend\run_mobile_https.py""" }
         default { throw 'Unknown component.' }
     }
-    $child = Start-Process -FilePath $exe -WorkingDirectory $dir -ArgumentList $arguments -WindowStyle Hidden -PassThru
+    @{ FilePath=$exe; WorkingDirectory=$dir; ArgumentList=$arguments; WindowStyle="Hidden"; PassThru=$true }
+}
+
+function Start-PhysicalComponent([string]$Name) {
+    $launch = Get-PhysicalLaunch $Name
+    $child = Start-Process @launch
     Write-Host "$Name started (launcher PID $($child.Id))."
     for ($i=0; $i -lt 30; $i++) {
         Start-Sleep -Seconds 1
@@ -145,7 +152,7 @@ function Start-PhysicalComponent([string]$Name) {
     throw "$Name readiness timed out; inspect PID $($child.Id) before retrying."
 }
 
-function Invoke-PhysicalOperation([string[]]$Components,[switch]$DryRun,[switch]$Connectivity) {
+function Invoke-PhysicalOperation([string[]]$Components,[switch]$DryRun,[switch]$Connectivity,[switch]$Unified) {
     $ErrorActionPreference = 'Stop'
     $saved = @($env:PYTHONPATH,$env:DJANGO_SETTINGS_MODULE,$env:PYTHONDONTWRITEBYTECODE)
     $mutex = $null
@@ -160,6 +167,7 @@ function Invoke-PhysicalOperation([string[]]$Components,[switch]$DryRun,[switch]
             try { $held = $mutex.WaitOne(0) } catch [Threading.AbandonedMutexException] { $held = $true }
             if (!$held) { throw 'Another physical launcher is active.' }
         }
+        if ($Unified) { Invoke-UnifiedStartup -DryRun:$DryRun; return }
         $config = Get-PhysicalConfiguration
         foreach ($key in 'database','ocr','googleOff','token','gemini','camera','modules') {
             if (!$config.$key) { throw "Physical preflight failed: $key. See docs/setup-windows.md." }

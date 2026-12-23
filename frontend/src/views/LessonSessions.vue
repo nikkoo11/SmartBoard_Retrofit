@@ -83,6 +83,15 @@ async function saveSession() {
   } catch { formError.value = 'Failed to save session' }
 }
 
+async function cancelSession(s) {
+  if (!confirm(`Cancel “${s.title}” (${s.course_code}, ${s.date})? This cannot be undone. History will be kept and no PDF will be created.`)) return
+  error.value = ''
+  try {
+    await api.cancelSession(s.id)
+    await fetchSessions()
+  } catch (e) { error.value = e.message || 'Could not cancel this lesson.' }
+}
+
 async function deleteSession(s) {
   if (!confirm("This also deletes this session's captures and PDFs. Continue?")) return
   try {
@@ -143,6 +152,7 @@ onMounted(async () => { await loadAllCourses(); await fetchSessions() })
         <option value="capturing">Capturing</option>
         <option value="processing">Processing</option>
         <option value="finalized">Finalized</option>
+        <option value="cancelled">Cancelled</option>
       </select>
     </div>
 
@@ -186,7 +196,12 @@ onMounted(async () => { await loadAllCourses(); await fetchSessions() })
               <td style="color:var(--muted);">{{ s.capture_count }}</td>
               <td style="color:var(--muted);">{{ s.pdf_count }}</td>
               <td style="text-align:right;" @click.stop>
-                <div style="display:inline-flex; align-items:center; gap:.25rem;">
+                <div v-if="s.status !== 'cancelled'" style="display:inline-flex; align-items:center; gap:.25rem;">
+                  <button
+                    v-if="s.cancelled_at === null && ['draft', 'processing'].includes(s.status) && !s.capture_count && !s.pdf_count"
+                    class="btn btn-ghost btn-sm"
+                    @click="cancelSession(s)"
+                  >Cancel lesson</button>
                   <button
                     v-if="s.status === 'draft' || s.status === 'processing'"
                     class="btn btn-ghost"
@@ -240,11 +255,11 @@ onMounted(async () => { await loadAllCourses(); await fetchSessions() })
           </div>
           <div>
             <label style="display:block; font-size:.8125rem; font-weight:500; margin-bottom:.375rem; color:var(--muted);">Status</label>
-            <select v-model="form.status">
+            <select v-model="form.status" :disabled="form.status === 'finalized'">
               <option value="draft">Draft</option>
               <option value="capturing">Capturing</option>
               <option value="processing">Processing</option>
-              <option value="finalized">Finalized</option>
+              <option v-if="form.status === 'finalized'" value="finalized">Finalized</option>
             </select>
           </div>
           <div>

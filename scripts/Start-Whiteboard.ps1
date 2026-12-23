@@ -3,4 +3,9 @@ param(
     [switch]$DryRun
 )
 . "$PSScriptRoot\Common.ps1"
-Invoke-PhysicalOperation -Components @('Backend','OcrWorker','CameraService','Frontend') -DryRun:$DryRun
+. "$PSScriptRoot\PhysicalStartup.ps1"
+try { Invoke-PhysicalOperation -Unified -DryRun:$DryRun }
+catch {
+    Write-Host $_.Exception.Message -ForegroundColor Red
+    exit 1
+}

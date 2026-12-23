@@ -17,7 +17,7 @@ const arming   = ref(false)
 const processingStatus = ref({ status: 'idle' })
 const retryingProcessing = ref(false)
 
-const statusLabels = { draft:'Draft', capturing:'Capturing', processing:'Processing', finalized:'Finalized' }
+const statusLabels = { draft:'Draft', capturing:'Capturing', processing:'Processing', finalized:'Finalized', cancelled:'Cancelled' }
 
 async function fetchData() {
   loading.value = true; error.value = ''
@@ -115,7 +115,7 @@ onMounted(fetchData)
           <span v-if="arming" class="spinner" style="width:12px;height:12px;border-width:2px;"></span>
           Stop Capture
         </button>
-        <router-link :to="'/capture?session=' + id" class="btn btn-secondary btn-sm">Open in Capture →</router-link>
+        <router-link v-if="session && session.status !== 'cancelled'" :to="'/capture?session=' + id" class="btn btn-secondary btn-sm">Open in Capture →</router-link>
       </div>
     </div>
 
@@ -146,7 +146,8 @@ onMounted(fetchData)
       </div>
 
       <!-- Processing Status -->
-      <div v-if="session.status === 'processing' || processingStatus.processing_status" style="margin-top:1rem; padding-top:1rem; border-top:1px solid var(--border);">
+      <p v-if="session.status === 'cancelled'">Cancelled {{ new Date(session.cancelled_at).toLocaleString() }} by user #{{ session.cancelled_by }}.</p>
+      <div v-else-if="session.status === 'processing' || processingStatus.processing_status" style="margin-top:1rem; padding-top:1rem; border-top:1px solid var(--border);">
         <div class="section-title" style="margin-bottom:.5rem;">Automatic Processing</div>
         <div v-if="processingStatus.processing_status">
           <div style="display:flex; align-items:center; gap:.75rem; flex-wrap:wrap;">
@@ -200,7 +201,8 @@ onMounted(fetchData)
       <div v-if="captures.length === 0" class="card">
         <div class="empty-state" style="padding:1.5rem 1rem;">
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5"><path d="M23 19a2 2 0 0 1-2 2H3a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h4l2-3h6l2 3h4a2 2 0 0 1 2 2z"/><circle cx="12" cy="13" r="4"/></svg>
-          <span>No captures yet. <router-link :to="'/capture?session=' + id">Open Whiteboard Capture</router-link> to add images.</span>
+          <span v-if="session?.status === 'cancelled'">No captures.</span>
+          <span v-else>No captures yet. <router-link :to="'/capture?session=' + id">Open Whiteboard Capture</router-link> to add images.</span>
         </div>
       </div>
       <div v-else style="display:flex; flex-direction:column; gap:.875rem;">
@@ -230,7 +232,8 @@ onMounted(fetchData)
       <div v-if="pdfs.length === 0" class="card">
         <div class="empty-state" style="padding:1.5rem 1rem;">
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/></svg>
-          <span>No PDFs generated yet. Finalize the session from the Whiteboard Capture view.</span>
+          <span v-if="session?.status === 'cancelled'">No PDF generated.</span>
+          <span v-else>No PDFs generated yet. Finalize the session from the Whiteboard Capture view.</span>
         </div>
       </div>
       <ul v-else style="margin:0; padding:0; list-style:none; display:flex; flex-direction:column; gap:.5rem;">

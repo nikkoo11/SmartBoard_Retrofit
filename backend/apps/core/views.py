@@ -171,9 +171,19 @@ class CourseViewSet(viewsets.ModelViewSet):
     def update(self, request, *args, **kwargs):
         return super().update(request, *args, **kwargs)
 
+    @transaction.atomic
+    def destroy(self, request, *args, **kwargs):
+        course = self.get_object()
+        # A course deletion cascades to lessons. Serialize it with cancellation.
+        statuses = course.sessions.select_for_update().order_by('pk').values_list('status', flat=True)
+        if 'cancelled' in statuses:
+            return Response({'detail': 'This course contains retained cancellation history.'}, status=409)
+        self.perform_destroy(course)
+        return Response(status=204)
+
     def get_queryset(self):
         qs = super().get_queryset()
-        if self.action in ('update', 'partial_update'):
+        if self.action in ('update', 'partial_update', 'destroy'):
             return qs.select_for_update(of=('self',))
         return qs
 
@@ -224,7 +234,7 @@ class LessonSessionViewSet(OwnedQuerysetMixin, viewsets.ModelViewSet):
 
     def get_queryset(self):
         qs = super().get_queryset()
-        if self.action in ('update', 'partial_update', 'arm', 'disarm'):
+        if self.action in ('update', 'partial_update', 'arm', 'disarm', 'cancel', 'destroy'):
             return qs.select_for_update(of=('self',))
         return qs
 
@@ -287,7 +297,7 @@ class LessonSessionViewSet(OwnedQuerysetMixin, viewsets.ModelViewSet):
             course = list(courses.values())[0]
  
         course = Course.objects.select_for_update().get(pk=course.pk)
-        existing = LessonSession.objects.filter(
+        existing = LessonSession.objects.select_for_update().filter(
             course=course, status__in=LessonSession.OPEN_STATUSES
         ).order_by('-date', '-created_at').first()
         if existing is not None:
@@ -316,6 +326,40 @@ class LessonSessionViewSet(OwnedQuerysetMixin, viewsets.ModelViewSet):
         )
         return Response(self.get_serializer(session).data, status=status.HTTP_201_CREATED)
 
+    @transaction.atomic
+    def destroy(self, request, *args, **kwargs):
+        lesson = self.get_object()
+        if lesson.status == 'cancelled':
+            return Response({'detail': 'Cancelled lesson history is retained.'}, status=409)
+        self.perform_destroy(lesson)
+        return Response(status=204)
+
+    @action(detail=True, methods=['post'])
+    @transaction.atomic
+    def cancel(self, request, pk=None):
+        # Same lock order as arm/disarm and device commands. get_object() scopes
+        # teachers to their own lessons and locks the current row before validation.
+        if not isinstance(request.data, dict) or request.data.get('confirm') is not True:
+            return Response({'detail': 'Explicit cancellation confirmation required.'}, status=400)
+        state = lock_state()
+        lesson = self.get_object()
+        if lesson.status == 'cancelled':
+            return Response(self.get_serializer(lesson).data)
+        if lesson.status not in ('draft', 'processing') or state.armed_session_id == lesson.pk:
+            return Response({'detail': 'Only disarmed draft or processing lessons can be cancelled.'}, status=409)
+        if lesson.pdf_generated or lesson.email_sent or lesson.captures.exists() or lesson.pdfs.exists():
+            return Response({'detail': 'This lesson has content or publication history.'}, status=409)
+        if (lesson.processing_status not in ('idle', 'failed', 'awaiting_review')
+                or lesson.capture_commands.filter(status__in=['pending', 'processing']).exists()
+                or lesson.processing_tasks.filter(status__in=['pending', 'running']).exists()
+                or lesson.controllerticket_set.filter(expires_at__gt=timezone.now()).exists()):
+            return Response({'detail': 'Processing, a command or a controller ticket is still active.'}, status=409)
+        lesson.status = 'cancelled'
+        lesson.cancelled_at = timezone.now()
+        lesson.cancelled_by = request.user
+        lesson.save(update_fields=['status', 'cancelled_at', 'cancelled_by'])
+        return Response(self.get_serializer(lesson).data)
+
     @action(detail=True, methods=['post'], url_path='generate-pdf')
     def generate_pdf(self, request, pk=None):
         session = self.get_object()
@@ -329,8 +373,8 @@ class LessonSessionViewSet(OwnedQuerysetMixin, viewsets.ModelViewSet):
         """Explicitly arm this session for the camera."""
         state = lock_state()
         session = self.get_object()
-        if session.status == 'finalized':
-            return Response({'detail': 'Cannot arm a finalized session.'},
+        if session.status in ('finalized', 'cancelled'):
+            return Response({'detail': f'Cannot arm a {session.status} session.'},
                             status=status.HTTP_409_CONFLICT)
         current = _armed_session(state)
         if current is not None and current.pk != session.pk:
@@ -399,6 +443,11 @@ class CaptureViewSet(OwnedQuerysetMixin, viewsets.ModelViewSet):
 
         try:
             with transaction.atomic():
+                lesson = LessonSession.objects.select_for_update().get(pk=serializer.validated_data['session'].pk)
+                if not can_access_session(request.user, lesson):
+                    raise PermissionDenied()
+                if lesson.status == 'cancelled':
+                    return Response({'detail': 'Cannot upload to a cancelled lesson.'}, status=409)
                 if command_id is not None:
                     try:
                         command = CaptureCommand.objects.select_for_update().get(pk=command_id)
@@ -1042,14 +1091,14 @@ def device_capture(request):
     try:
         with transaction.atomic():
             command = None
+            current = locked_lesson(lock_state())
+            if not current or current.pk != session.pk or current.status != 'capturing':
+                return Response({'detail': 'Armed session changed.'}, status=409)
             if 'command_id' in request.data:
                 try:
                     command_id = UUID(str(request.data['command_id']))
                 except ValueError:
                     return Response({'detail': 'Invalid command_id.'}, status=400)
-                current = locked_lesson(lock_state())
-                if not current or current.pk != session.pk or current.status != 'capturing':
-                    return Response({'detail': 'Armed session changed.'}, status=409)
                 command = CaptureCommand.objects.select_for_update().filter(
                     pk=command_id, session=current,
                 ).first()
@@ -1189,9 +1238,9 @@ def device_capture_command_claim(request, command_id):
                         status=status.HTTP_403_FORBIDDEN)
 
     # Session must still be active (not finalized)
-    if command.session.status == 'finalized':
+    if command.session.status in ('finalized', 'cancelled'):
         return Response({
-            'detail': 'Session is finalized; command cancelled.',
+            'detail': f'Session is {command.session.status}; command cancelled.',
             'command_id': str(command.id),
         }, status=status.HTTP_409_CONFLICT)
 
@@ -1398,13 +1447,18 @@ def device_retry_processing(request):
         except LessonSession.DoesNotExist:
             return Response({'detail': 'Session not found.'}, status=status.HTTP_404_NOT_FOUND)
     
+    if session.status == 'cancelled':
+        return Response({'detail': 'Cannot retry a cancelled lesson.'}, status=409)
     if session.processing_status != 'failed':
         return Response({
             'detail': 'Can only retry failed sessions.',
             'current_processing_status': session.processing_status,
         }, status=status.HTTP_409_CONFLICT)
     
-    result = enqueue_retry_session(session.id)
+    try:
+        result = enqueue_retry_session(session.id)
+    except SessionProcessingError as exc:
+        return Response({'detail': str(exc)}, status=409)
     return Response({
         'retried': True,
         'session_id': session.id,

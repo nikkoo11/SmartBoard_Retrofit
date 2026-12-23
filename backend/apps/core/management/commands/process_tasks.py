@@ -15,6 +15,7 @@ from apps.core.processing_service import (
     SessionProcessingError,
 )
 from apps.core.ocr_service import _sanitize_error
+from startup_status import record_poll
 
 logger = logging.getLogger(__name__)
 
@@ -94,7 +95,9 @@ class Command(BaseCommand):
                 # First poll covers startup and --once as well.
                 recover_stale_tasks()
                 self.process_pending_tasks()
+                record_poll('ok')
             except Exception as e:
+                record_poll(type(e).__name__)
                 logger.exception('Error in task worker')
                 self.stderr.write(f'Worker error: {e}')
 

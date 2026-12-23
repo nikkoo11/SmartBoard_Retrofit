@@ -18,6 +18,8 @@ class PdfNotReady(APIException):
 
 
 def _ready_captures(session):
+    if session.status == 'cancelled':
+        raise PdfNotReady('Cancelled lessons cannot be finalized.')
     captures = list(session.captures.select_for_update().order_by('created_at', 'pk'))
     if not captures:
         raise ValidationError({'detail': 'This session has no captures yet.'})

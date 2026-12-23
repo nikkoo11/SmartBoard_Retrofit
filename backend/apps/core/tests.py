@@ -802,8 +802,10 @@ class CaptureCommandTests(_DeviceTestBase):
 
     def test_command_on_finalized_session_rejected(self):
         self.client.post('/api/sessions/%d/arm/' % self.session.id)
-        self.client.patch('/api/sessions/%d/' % self.session.id,
-                         {'status': 'finalized'}, format='json')
+        # Simulate an old armed reference to a finalized lesson. Generic PATCH
+        # cannot finalize a session and is tested separately.
+        self.session.status = 'finalized'
+        self.session.save(update_fields=['status'])
         self.session.refresh_from_db()
         self.assertEqual(self.session.status, 'finalized')
         res = self.client.post('/api/device/capture-request/', **self.auth)
