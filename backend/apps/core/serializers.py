@@ -78,6 +78,14 @@ class LessonSessionSerializer(serializers.ModelSerializer):
         """
         open_statuses = LessonSession.OPEN_STATUSES
         creating = self.instance is None
+        if not creating and self.instance.status == 'cancelled':
+            raise serializers.ValidationError({'detail': 'Cancelled lessons cannot be edited.'})
+        if attrs.get('status') == 'cancelled' or any(
+            field in self.initial_data for field in ('cancelled_at', 'cancelled_by')
+        ):
+            raise serializers.ValidationError({'detail': 'Use the confirmed cancellation action.'})
+        if attrs.get('status') == 'finalized' and (creating or self.instance.status != 'finalized'):
+            raise serializers.ValidationError({'detail': 'Use final PDF generation to finalize a lesson.'})
         course = attrs.get('course') or (self.instance.course if self.instance else None)
         new_status = attrs.get('status', self.instance.status if self.instance else 'draft')
         becoming_open = (

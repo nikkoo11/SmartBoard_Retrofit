@@ -608,6 +608,10 @@ static bool isCurrentBleGen(uint32_t connGen) {
   return ok;
 }
 
+// Explicit opt-in for this physically controlled prototype, not a fallback.
+#define WB_PROTOTYPE_NVS 1
+#include "BoardIdentity.h"
+
 static void processMobileCommand(BleMobileCmd& cmd) {
   if (!isCurrentBleGen(cmd.conn_gen)) {
     return;
@@ -630,6 +634,11 @@ static void processMobileCommand(BleMobileCmd& cmd) {
   }
 
   const char* action = actionItem->valuestring;
+  if (strcmp(action, "identify") == 0) {
+    cJSON_Delete(root);
+    Identity::begin(cmd);
+    return;
+  }
   if (strcmp(action, "ping") == 0) {
     snprintf(ack, sizeof(ack),
              "{\"v\":1,\"corr\":%u,\"kind\":\"diagnostic\",\"status\":\"pong\",\"mobile_enabled\":false,\"wifi\":%s,\"server\":%s,\"screen\":%d}",
@@ -939,6 +948,8 @@ static void onWifiEvent(arduino_event_t *event) {
       Serial.println(WiFi.localIP());
       break;
     case ARDUINO_EVENT_WIFI_STA_DISCONNECTED: {
+      Identity::networkChanged.store(true);
+      Identity::syncedAt.store(0);
       wifiLastReason = event->event_info.wifi_sta_disconnected.reason;
       wifiDisconnected = true;
       wifiGotIp = false;
@@ -1172,6 +1183,7 @@ static void syncDashboardFromState() {
       dashMainSubMessage = "Short: capture | Long: end session";
       break;
   }
+  Identity::overlay();
 }
 
 static void updateDashboard() {
@@ -1554,6 +1566,9 @@ void setup() {
   updateDashboard();
 
   pinMode(BUTTON_PIN, INPUT_PULLUP);
+#if WB_PROTOTYPE_NVS
+  Identity::checkLocalSetup();
+#endif
   Serial.println("Physical button enabled on GPIO2.");
 
   WiFi.mode(WIFI_STA);
@@ -1575,6 +1590,7 @@ void setup() {
 void loop() {
   maintainWiFi();
   maintainBle();
+  Identity::maintain();
 
   if (!wifiConnected) {
     deviceStatusValid = false;

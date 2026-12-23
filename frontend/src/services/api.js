@@ -129,6 +129,7 @@ export const api = {
   createSession: (data) => request('/sessions/', { method: 'POST', body: data }),
   updateSession: (id, data) => request(`/sessions/${id}/`, { method: 'PATCH', body: data }),
   deleteSession: (id) => request(`/sessions/${id}/`, { method: 'DELETE' }),
+  cancelSession: (id) => request(`/sessions/${id}/cancel/`, { method: 'POST', body: { confirm: true } }),
   armSession: (id) => request(`/sessions/${id}/arm/`, { method: 'POST' }),
   disarmSession: (id) => request(`/sessions/${id}/disarm/`, { method: 'POST' }),
   generatePdf: (id) => request(`/sessions/${id}/generate-pdf/`, { method: 'POST' }),

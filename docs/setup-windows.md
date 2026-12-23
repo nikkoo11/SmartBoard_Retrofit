@@ -8,7 +8,7 @@ Run PowerShell from the repository root. These launchers are for a trusted test 
 - Keep the external settings module at `%LOCALAPPDATA%\SmartBoardPhysical\smartboard_physical_settings.py`. The scripts set that directory as PYTHONPATH, set DJANGO_SETTINGS_MODULE to smartboard_physical_settings, and use the backend venv with -B and PYTHONDONTWRITEBYTECODE=1. Caller environment values are restored afterwards.
 - The settings must select PostgreSQL database smartboard_physical_db, enable OCR_UPLOAD_TRIGGER_ENABLED, disable GOOGLE_AUTH_ENABLED and allow localhost, 127.0.0.1 and the current Wi-Fi IPv4. The launch guard checks local hosts; use the connectivity report for the Wi-Fi address.
 - Backend settings load the private backend .env. Existing process environment variables take precedence. A device token and Gemini API key must be present. A presence check does not verify authentication, model access or quota. Do not put secrets in scripts, arguments, Vite variables or screenshots.
-- Preflight checks settings and module discovery, not database connectivity, migrations, model availability or webcam functionality. The camera imports httpx and cv2. Close browser camera previews, Teams and other webcam users. Windows per-user camera activity metadata cannot guarantee exclusive hardware access.
+- The unified launcher checks physical PostgreSQL connectivity, USB camera enumeration and Windows camera-use metadata. It does not check migrations, Gemini quota or image quality. Close browser camera previews, Teams and other webcam users. Windows metadata cannot guarantee exclusive hardware access.
 - Check the frontend VITE_API_BASE_URL points to the intended API. The default localhost address works on the laptop, not on another device.
 
 ## Read-only checks
@@ -27,7 +27,11 @@ Test-System is the combined cold-start preflight, not a monitor. A running stack
 .\scripts\Start-Whiteboard.ps1 -Environment Physical
 ```
 
-The launcher serializes startup attempts and checks for existing listeners and processes before starting anything. It does not adopt a running stack. It starts hidden background processes, prints launcher PIDs and waits for backend health before starting dependents. A startup failure leaves earlier processes running. Record PIDs and verify process trees before any manual shutdown. The worker can process pending jobs and the camera can claim real commands as soon as they start.
+Repeat the same command to fill gaps. The unified launcher serializes startup, verifies project commands, virtual-environment process trees and listener ownership, then checks live responses. It leaves unrelated or ambiguous processes alone. A blocked service does not stop already running services. Fix the reported cause and rerun. The worker can process pending jobs; the launcher does not enqueue work. It refuses to launch the camera against outstanding commands in a capturing session.
+
+Mobile HTTPS uses the existing deployment marker, hotspot address and local CA. Check [mobile health](https://192.168.137.1:8443/api/health/) on a trusted device. The launcher does not change certificates, gates, Wi-Fi, firewall or time configuration. If Windows Time replies but is unsynchronized, inspect `w32tm /query /status`; a listening socket alone is insufficient. A recent device poll is not proof of secure board identity or off-host HTTPS/NTP access.
+
+Worker and camera polling results are recorded as short PID-specific status files in the external physical directory. A busy or older process without fresh evidence is UNVERIFIED, never duplicated. An idle camera poll does not open the webcam. Run `.\scripts\Test-PhysicalStartup.ps1` for simulated startup checks without hardware or real launches.
 
 Manual fallback: run these individually in order, not alongside the combined launcher. Each accepts -DryRun. Dependent scripts require a single healthy physical backend with the explicit settings argument and absolute manage.py path used by Start-Backend.
 
@@ -44,6 +48,7 @@ Manual fallback: run these individually in order, not alongside the combined lau
 | Worker | backend venv Python -B manage.py process_tasks --settings=smartboard_physical_settings (continuous; default 5-second poll) |
 | Camera | backend venv Python -B, private settings bootstrap, then camera_service.py with no flags |
 | Frontend | node node_modules/vite/bin/vite.js --host localhost --port 5173 --strictPort from frontend |
+| Mobile HTTPS | backend venv Python -B run_mobile_https.py (hotspot only, port 8443) |
 
 The [camera daemon](../backend/camera_service.py) does not load an environment file itself. Its launcher sets SERVER_BASE_URL to http://127.0.0.1:8000 (the daemon appends /api/device/) and supplies DEVICE_TOKEN from physical settings in the child only. Optional defaults: CAMERA_INDEX=0, CAMERA_WIDTH=1280, CAMERA_HEIGHT=720, JPEG_QUALITY=92, BURST_FRAMES=5, POLL_INTERVAL_SECONDS=1.0. The [example](../backend/camera_service.env.example) is not loaded automatically. The daemon's own --dry-run **opens the camera and writes a JPEG**; the PowerShell -DryRun does neither.
 

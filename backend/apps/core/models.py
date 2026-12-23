@@ -78,6 +78,7 @@ class LessonSession(models.Model):
         ('capturing', 'Capturing'),
         ('processing', 'Processing'),
         ('finalized', 'Finalized'),
+        ('cancelled', 'Cancelled'),
     ]
     PROCESSING_STATUS_CHOICES = [
         ('idle', 'Idle'),
@@ -102,6 +103,11 @@ class LessonSession(models.Model):
     title = models.CharField(max_length=200)
     date = models.DateField()
     status = models.CharField(max_length=20, choices=STATUS_CHOICES, default='draft')
+    cancelled_at = models.DateTimeField(null=True, editable=False)
+    cancelled_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL, null=True, editable=False, on_delete=models.PROTECT,
+        related_name='cancelled_lessons',
+    )
     notes = models.TextField(blank=True)
     started_at = models.DateTimeField(null=True, blank=True)
     ended_at = models.DateTimeField(null=True, blank=True)
@@ -115,6 +121,17 @@ class LessonSession(models.Model):
     retry_count = models.PositiveIntegerField(default=0)
     pdf_generated = models.BooleanField(default=False)
     email_sent = models.BooleanField(default=False)
+
+    class Meta:
+        constraints = [
+            models.CheckConstraint(
+                condition=(
+                    models.Q(status='cancelled', cancelled_by__isnull=False, cancelled_at__isnull=False)
+                    | (~models.Q(status='cancelled') & models.Q(cancelled_by__isnull=True, cancelled_at__isnull=True))
+                ),
+                name='lesson_cancellation_audit',
+            ),
+        ]
 
     def __str__(self):
         return self.title

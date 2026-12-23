@@ -8,6 +8,11 @@ from .processing_service import process_session_automatically, SessionProcessing
 logger = logging.getLogger(__name__)
 
 
+def _lock_for_enqueue(session_id):
+    if LessonSession.objects.select_for_update().get(pk=session_id).status == 'cancelled':
+        raise SessionProcessingError('Cannot enqueue a cancelled lesson.', stage='init')
+
+
 def ensure_capture_ocr_task(capture):
     """Return the single OCR task associated with a persisted Capture."""
     if capture is None or capture.pk is None:
@@ -28,6 +33,7 @@ def ensure_capture_ocr_task(capture):
 def enqueue_process_session(session_id):
     """Enqueue a session processing task."""
     with transaction.atomic():
+        _lock_for_enqueue(session_id)
         # Check if there's already a pending/running task for this session
         existing = ProcessingTask.objects.filter(
             session_id=session_id,
@@ -49,6 +55,7 @@ def enqueue_process_session(session_id):
 def enqueue_retry_session(session_id):
     """Enqueue a session retry task."""
     with transaction.atomic():
+        _lock_for_enqueue(session_id)
         # Check if there's already a pending/running task for this session
         existing = ProcessingTask.objects.filter(
             session_id=session_id,

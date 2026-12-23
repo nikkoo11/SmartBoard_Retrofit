@@ -9,6 +9,7 @@ from uuid import uuid4
 
 import cv2
 import httpx
+from startup_status import record_poll
 
 
 def capture_burst(index, width, height, frames, quality):
@@ -52,6 +53,7 @@ def serve(client, options, interval):
                 response = client.post('capture-commands/claim-next/')
                 response.raise_for_status()
                 if response.status_code == 204:
+                    record_poll('idle')
                     delay = 1
                     time.sleep(interval)
                     continue
@@ -74,6 +76,7 @@ def serve(client, options, interval):
         except Exception as exc:
             # Keep the same JPEG on uncertain delivery. Never log headers or response bodies.
             reason = f'HTTP {exc.response.status_code}' if isinstance(exc, httpx.HTTPStatusError) else type(exc).__name__
+            record_poll(reason)
             logging.warning('%s during %s; retry in %ds', reason,
                             'claim' if command is None else 'capture/upload', delay)
             time.sleep(delay)

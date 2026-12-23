@@ -315,7 +315,8 @@ class AssignmentMigrationTest(TransactionTestCase):
         self.assertIsNone(Course.objects.get(pk=course.pk).assigned_professor_id)
         self.assertEqual(StudentProfile.objects.get(pk=member.pk).course_id, course.pk)
         self.assertEqual(SectionEnrollmentCode.objects.get(pk=code.pk).course_id, course.pk)
-        from .models import PdfDocument
-        retained = PdfDocument.objects.get(pk=pdf.pk)
+        # Resolve the related lesson at 0022, before cancellation audit columns exist.
+        historical = executor.loader.project_state(after).apps
+        retained = historical.get_model('core', 'PdfDocument').objects.get(pk=pdf.pk)
         self.assertEqual((retained.session.course_id, retained.session.owner_id, retained.file.name),
                          (course.pk, user.pk, 'pdfs/historical.pdf'))
