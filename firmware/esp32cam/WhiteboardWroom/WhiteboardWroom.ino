@@ -17,11 +17,13 @@
 #include <WiFi.h>
 #include <WiFiClient.h>
 #include <HTTPClient.h>
+#if !WB_QR2_DIAGNOSTICS
 #include <BLEDevice.h>
 #include <BLEServer.h>
 #include <BLEUtils.h>
 #include <BLE2902.h>
 #include <BLESecurity.h>
+#endif
 #include <cJSON.h>  // bundled ESP32 core JSON parser
 #include <SPI.h>
 #include <Adafruit_GFX.h>
@@ -155,6 +157,9 @@ bool deviceStatusValid = false;
 // false in M3B and cannot be enabled remotely through BLE.
 static const bool MOBILE_EXECUTION_ENABLED = false;
 
+#if WB_QR2_DIAGNOSTICS
+#include "Qr2Health.h"
+#else
 static const char* BLE_DEVICE_NAME        = "Whiteboard-Retrofit";
 static const char* BLE_SERVICE_UUID       = "7b900001-4a7c-4e8e-9b1f-3c8a6d2e1000";
 static const char* BLE_CMD_CHAR_UUID      = "7b900002-4a7c-4e8e-9b1f-3c8a6d2e1000";
@@ -831,6 +836,7 @@ static void maintainBle() {
     Serial.println("[BLE] Advertising restarted.");
   }
 }
+#endif  // WB_QR2_DIAGNOSTICS
 
 // =====================================================
 // 6b. WI-FI CONNECTION STATE MACHINE (non-blocking, event-driven)
@@ -1189,7 +1195,9 @@ static void syncDashboardFromState() {
       dashMainSubMessage = "Short: capture | Long: end session";
       break;
   }
+#if !WB_QR2_DIAGNOSTICS
   Identity::overlay();
+#endif
 }
 
 static void updateDashboard() {
@@ -1310,6 +1318,11 @@ static void scanWifiNetworks() {
 }
 
 static void wifiBeginAttempt() {
+#if WB_QR2_DIAGNOSTICS
+  // Do not carry a host override or failed polls across Wi-Fi associations.
+  activeHostIndex = 0;
+  serverFailureCount = 0;
+#endif
   wifiGotIp = false;
   wifiDisconnected = false;
   wifiStaStarted = false;
@@ -1363,7 +1376,7 @@ static void maintainWiFi() {
       break;
 
     case WIFI_STATE_FAILED:
-      if (millis() >= wifiRetryAt) {
+      if (int32_t(millis() - wifiRetryAt) >= 0) {
         Serial.println("Retrying Wi-Fi connection...");
         wifiBeginAttempt();
       }
@@ -1438,6 +1451,24 @@ static bool applyDeviceStatus(const cJSON* body) {
   return true;
 }
 
+#if WB_QR2_DIAGNOSTICS
+static void schedulePrimaryRetry() {
+  // Fail closed before requesting disconnect; the driver event is asynchronous.
+  Identity::cancelled.store(true);
+  Identity::networkChanged.store(true);
+  Identity::syncedAt.store(0);
+  deviceStatusValid = false;
+  pressedLesson = 0;
+  wifiConnected = false;
+  wifiGotIp = false;
+  activeWifiIndex = activeHostIndex = 0;
+  wifiFailedAttempts = serverFailureCount = 0;
+  wifiState = WIFI_STATE_FAILED;
+  wifiRetryAt = millis() + WIFI_RETRY_INTERVAL_MS;
+  WiFi.disconnect(false, false, 0);  // No wait, no credential erasure.
+}
+#endif
+
 static void pollDeviceStatus() {
   cJSON* body = nullptr;
   int status = readStatus(buildApiUrl("/device/status/"), body);
@@ -1452,7 +1483,21 @@ static void pollDeviceStatus() {
   pressedLesson = 0;
   currentScreen = serverAuthFailed ? SCREEN_AUTH_FAILED :
       (serverReachable ? SCREEN_SERVER_ERROR : SCREEN_SERVER_OFFLINE);
+#if WB_QR2_DIAGNOSTICS
+  // An HTTP error is not a lost network. On fallback the host is pinned,
+  // so toggling activeHostIndex cannot restore connectivity.
+  constexpr int hostFailures = 3;
+  if (serverReachable || !wifiConnected) {
+    serverFailureCount = 0;
+  } else if (activeWifiIndex == 1) {
+    if (++serverFailureCount >= 2 * hostFailures) schedulePrimaryRetry();
+  } else if (++serverFailureCount >= hostFailures) {
+    serverFailureCount = 0;
+    switchDjangoHost();
+  }
+#else
   if (!serverReachable && ++serverFailureCount >= 3) switchDjangoHost();
+#endif
 }
 
 static void pollProcessingStatus() {
@@ -1584,7 +1629,9 @@ void setup() {
 
   scanWifiNetworks();
   wifiBeginAttempt();
+#if !WB_QR2_DIAGNOSTICS
   initBleController();
+#endif
 
   Serial.println("Firmware setup completed.");
 }
@@ -1595,12 +1642,21 @@ void setup() {
 
 void loop() {
   maintainWiFi();
+#if !WB_QR2_DIAGNOSTICS
   maintainBle();
+#endif
   Identity::maintain();
 
   if (!wifiConnected) {
     deviceStatusValid = false;
     pressedLesson = 0;
+#if WB_QR2_DIAGNOSTICS
+    // Treat any button held through the outage as already consumed. Require
+    // a debounced release before a fresh press can acquire a lesson ID.
+    stableButtonState = lastRawButtonState = LOW;
+    longPressHandled = true;
+    lastDebounceTime = millis();
+#endif
 
     currentScreen = SCREEN_NO_WIFI;
     syncDashboardFromState();

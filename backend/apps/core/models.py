@@ -1,6 +1,9 @@
 ﻿import uuid
+from datetime import timedelta
 from django.conf import settings
 from django.db import models
+from django.db.models.functions import Coalesce
+from django.dispatch import receiver
 
 
 class GoogleIdentity(models.Model):
@@ -214,6 +217,8 @@ class ControllerBoard(models.Model):
     id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
     credential_digest = models.CharField(max_length=64, unique=True)
     enabled = models.BooleanField(default=False)
+    last_authenticated_at = models.DateTimeField(null=True, editable=False)
+    identity_generation = models.PositiveBigIntegerField(default=1, editable=False)
 
 
 class ControllerTicket(models.Model):
@@ -262,6 +267,129 @@ class CameraState(models.Model):
     def save(self, *args, **kwargs):
         self.pk = 1  # enforce singleton
         super().save(*args, **kwargs)
+
+
+class AssociationState(models.TextChoices):
+    ISSUED = 'issued'
+    PENDING = 'pending'
+    ACTIVE = 'active'
+    EXPIRED = 'expired'
+    CANCELLED = 'cancelled'
+    RELEASED = 'released'
+    REVOKED = 'revoked'
+
+
+QR_LIVE = ('issued', 'pending', 'active')
+QR_OWNED = ('pending', 'active')
+QR_CLOSED = ('expired', 'cancelled', 'released', 'revoked')
+QR_DIGEST = r'^[0-9a-f]{64}$'
+
+
+def _qr_shape(*fields):
+    return models.Q(**{field + '__isnull': False for field in fields})
+
+
+class BoardAssociation(models.Model):
+    """One offer through closure. No classroom or command authority."""
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    board = models.ForeignKey(ControllerBoard, on_delete=models.CASCADE)
+    station = models.ForeignKey(CameraState, on_delete=models.CASCADE)
+    identity_generation = models.PositiveBigIntegerField()
+    state = models.CharField(max_length=10, choices=AssociationState.choices)
+    token_digest = models.CharField(max_length=64, unique=True, editable=False)
+    issued_at = models.DateTimeField()
+    token_expires_at = models.DateTimeField()
+    teacher = models.ForeignKey(settings.AUTH_USER_MODEL, null=True, on_delete=models.CASCADE)
+    course = models.ForeignKey(Course, null=True, on_delete=models.CASCADE)
+    lesson = models.ForeignKey(LessonSession, null=True, on_delete=models.CASCADE)
+    login_digest = models.CharField(max_length=64, null=True, editable=False)
+    login_expires_at = models.DateTimeField(null=True)
+    claimed_at = models.DateTimeField(null=True)
+    confirmation_digest = models.CharField(max_length=64, null=True, editable=False)
+    confirmation_expires_at = models.DateTimeField(null=True)
+    confirmed_at = models.DateTimeField(null=True)
+    last_renewed_at = models.DateTimeField(null=True)
+    lease_expires_at = models.DateTimeField(null=True)
+    closed_at = models.DateTimeField(null=True)
+
+    class Meta:
+        constraints = [
+            models.UniqueConstraint(fields=['station'], condition=models.Q(state__in=QR_LIVE),
+                                    name='qr_live_station'),
+            models.UniqueConstraint(fields=['board'], condition=models.Q(state__in=QR_LIVE),
+                                    name='qr_live_board'),
+            models.UniqueConstraint(fields=['login_digest'], condition=models.Q(state__in=QR_OWNED),
+                                    name='qr_live_login'),
+            models.CheckConstraint(name='qr_window_limits', condition=(
+                models.Q(token_expires_at__lte=models.F('issued_at') + timedelta(seconds=60)) &
+                models.Q(confirmation_expires_at__lte=models.F('claimed_at') + timedelta(seconds=15)) &
+                models.Q(lease_expires_at__lte=Coalesce('last_renewed_at', 'confirmed_at') +
+                         timedelta(seconds=120)))),
+            models.CheckConstraint(name='qr_offer', condition=models.Q(
+                token_digest__regex=QR_DIGEST, identity_generation__gt=0,
+                token_expires_at__gt=models.F('issued_at'))),
+            models.CheckConstraint(name='qr_closure', condition=(
+                models.Q(state__in=QR_LIVE, closed_at__isnull=True) |
+                models.Q(state__in=QR_CLOSED, closed_at__isnull=False,
+                         closed_at__gte=models.F('issued_at')))),
+            models.CheckConstraint(name='qr_claim', condition=(
+                models.Q(state__in=('issued', 'expired', 'cancelled', 'revoked'),
+                         teacher=None, course=None, lesson=None, login_digest=None,
+                         login_expires_at=None, claimed_at=None, confirmation_expires_at=None) |
+                (~models.Q(state='issued') &
+                 _qr_shape('teacher', 'course', 'login_digest', 'login_expires_at',
+                           'claimed_at', 'confirmation_expires_at') &
+                 models.Q(login_digest__regex=QR_DIGEST, claimed_at__gte=models.F('issued_at'),
+                          claimed_at__lt=models.F('token_expires_at'),
+                          login_expires_at__gt=models.F('claimed_at'),
+                          confirmation_expires_at__gt=models.F('claimed_at'))))),
+            models.CheckConstraint(name='qr_challenge', condition=(
+                models.Q(state='pending', confirmation_digest__isnull=False,
+                         confirmation_digest__regex=QR_DIGEST) |
+                (~models.Q(state='pending') & models.Q(confirmation_digest=None)))),
+            models.CheckConstraint(name='qr_lease', condition=(
+                (~models.Q(state__in=['active', 'released']) &
+                 models.Q(confirmed_at=None, last_renewed_at=None, lease_expires_at=None)) |
+                (models.Q(state__in=('active', *QR_CLOSED)) &
+                 _qr_shape('claimed_at', 'confirmed_at', 'lease_expires_at') &
+                 models.Q(confirmed_at__gte=models.F('claimed_at'),
+                          confirmed_at__lt=models.F('confirmation_expires_at'),
+                          login_expires_at__gt=models.F('confirmed_at'),
+                          lease_expires_at__gt=models.F('confirmed_at')) &
+                 (models.Q(last_renewed_at=None) |
+                  models.Q(last_renewed_at__gte=models.F('confirmed_at'),
+                           last_renewed_at__lt=models.F('lease_expires_at')))))),
+            *[models.CheckConstraint(name='qr_close_' + field, condition=(
+                models.Q(closed_at=None) | models.Q(**{field: None}) |
+                models.Q(closed_at__gte=models.F(field))))
+              for field in ('claimed_at', 'confirmed_at', 'last_renewed_at')],
+        ]
+
+
+class BoardAssociationEvent(models.Model):
+    """Sanitized snapshots, deliberately independent of session and parent deletion."""
+    association_id = models.UUIDField()
+    board_id = models.UUIDField()
+    station_id = models.PositiveBigIntegerField()
+    teacher_id = models.PositiveBigIntegerField(null=True)
+    state = models.CharField(max_length=10, choices=AssociationState.choices)
+    occurred_at = models.DateTimeField()
+
+    class Meta:
+        indexes = [models.Index(fields=['association_id', 'occurred_at'], name='qr_event_history')]
+        constraints = [
+            models.CheckConstraint(name='qr_event_state',
+                                   condition=models.Q(state__in=AssociationState.values)),
+        ]
+
+
+@receiver(models.signals.post_delete, sender='sessions.Session')
+def _close_mobile_login(sender, instance, using, **kwargs):
+    # Django deletes the session inside the collector transaction (including flush
+    # and clear_expired). The session row is already locked before the QR rows.
+    if instance.pk.startswith('m1_'):
+        from .qr_association import revoke_login
+        revoke_login(instance.pk, using)
 
 
 class ProcessingTask(models.Model):

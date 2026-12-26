@@ -29,6 +29,7 @@ SESSION_COOKIE_DOMAIN = CSRF_COOKIE_DOMAIN = None
 SESSION_COOKIE_PATH = CSRF_COOKIE_PATH = "/"
 MOBILE_CONTROLLER_ENABLED = False
 BOARD_IDENTITY_ENABLED = False  # Separate deployment decision; single worker only.
+QR_ASSOCIATION_ENABLED = False  # Requires 0027 and separate deployment approval.
 ROOT_URLCONF = "config.mobile_urls"
 MIDDLEWARE = [
     "django.middleware.security.SecurityMiddleware",
