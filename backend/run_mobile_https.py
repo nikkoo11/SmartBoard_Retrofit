@@ -56,8 +56,12 @@ def load_application():
 def restricted(application):
     from django.conf import settings
     from apps.core.board_association import METHODS, MAX_BODY
+    from apps.core import qr_views as qr
 
     routes = ROUTES.copy()
+    if qr.enabled():
+        routes.update(dict.fromkeys(qr.ROUTES, 'POST'))
+        routes[qr.CLAIM] = 'POST'
     prefix = "/api/controller/association/"
     if settings.BOARD_IDENTITY_ENABLED:
         routes.update({prefix + name + "/": method for name, method in METHODS.items()})
@@ -66,9 +70,20 @@ def restricted(application):
         headers = dict(scope["headers"])
         path = scope["path"]
         names = [name for name, _ in scope["headers"]]
-        board = path == prefix + "prove/"
+        claim = path == qr.CLAIM
+        is_qr = path in qr.ROUTES or claim
+        board = path == prefix + "prove/" or path in qr.ROUTES
         identity = path.startswith(prefix)
         length = headers.get(b"content-length", b"0")
+        if is_qr and path in routes and qr.enabled() and ipaddress.ip_address(scope["client"][0]) in NETWORK:
+            try:
+                qr.limits.take(('source', scope['client'][0]), 90)
+            except qr.Limited:
+                await send({"type": "http.response.start", "status": 429,
+                            "headers": [(b"cache-control", b"no-store"),
+                                        (b"content-type", b"application/json")]})
+                await send({"type": "http.response.body", "body": b'{"code":"rate_limited"}'})
+                return
         if (scope["scheme"] != "https"
                 or ipaddress.ip_address(scope["client"][0]) not in NETWORK
                 or headers.get(b"host") != f"{HOST}:{PORT}".encode()
@@ -77,6 +92,13 @@ def restricted(application):
                 or scope.get("raw_path", path.encode()) != path.encode()
                 or scope["query_string"] or names.count(b"authorization") != int(board)
                 or (board and any(n in headers for n in (b"cookie", b"x-csrftoken")))
+                or (is_qr and (
+                    not qr.enabled() or len(names) != len(headers)
+                    or not set(names) <= (qr.CLAIM_HEADERS if claim else qr.HEADERS)
+                    or (claim and not {b"cookie", b"x-csrftoken"} <= set(names))
+                    or headers.get(b"content-type") != b"application/json"
+                    or not length.isdigit() or len(length) > 3 or length.startswith(b"0")
+                    or int(length) > (qr.CLAIM_MAX_BODY if claim else qr.MAX_BODY)))
                 or (identity and (
                     any(b"_" in n for n in names)
                     or names.count(b"content-type") > 1
@@ -90,8 +112,12 @@ def restricted(application):
             await send({"type": "http.response.body", "body": b'{"code":"request_denied"}'})
             return
 
+        if is_qr:
+            scope = dict(scope, **{'wb.qr': qr.TLS_MARKER})
+
         async def no_store(event):
             if event["type"] == "http.response.start":
+                event["headers"] = [(k, v) for k, v in event["headers"] if k.lower() != b"cache-control"]
                 event["headers"].append((b"cache-control", b"no-store"))
             await send(event)
 

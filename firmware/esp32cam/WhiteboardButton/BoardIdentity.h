@@ -83,6 +83,7 @@ static void diagnosticInput() {
     Serial.println("[WB-DIAG] not-ready");
     return;
   }
+  trustFailure = {};
   healthOnly = true;
   launchWorker(r);
 }
@@ -116,6 +117,14 @@ static void maintain() {
   if (healthOnly) {
     if (!idleScreen() || !alive(pending) || !pBle2902->getNotifications()) cancelled = true;
     if (state == Running) return;
+    if (trustFailure.stage) {
+      Serial.printf("[WB-DIAG] failure stage=%s error=%d elapsedMs=%lu\n",
+                    trustFailure.stage, trustFailure.error, (unsigned long)trustFailure.elapsedMs);
+    }
+    if (cancelled) {
+      Serial.printf("[WB-DIAG] failure stage=cancelled elapsedMs=%lu\n",
+                    (unsigned long)(millis() - pending.started));
+    }
     Serial.println(!cancelled && state == Ready ? "[WB-DIAG] health-ok" : "[WB-DIAG] health-failed");
     secureZero(&pending, sizeof(pending));
     healthOnly = false;

@@ -11,7 +11,9 @@
 #include "PrototypeStorage.h"
 #endif
 
-// Included after the sketch's BLE queue and connection-generation helpers.
+#if WB_QR2_DIAGNOSTICS && (!WB_IDENTITY_DIAGNOSTICS || WB_PROTOTYPE_NVS || !defined(CONFIG_IDF_TARGET_ESP32))
+#error QR.2 is restricted to the WROOM health-only target.
+#endif
 namespace Identity {
 static_assert(!MOBILE_EXECUTION_ENABLED, "Identity never enables commands");
 constexpr char health[] = "{\"status\":\"ok\",\"service\":\"SmartBoard Retrofit backend\"}";
@@ -37,11 +39,17 @@ static bool clockReady() {
 }
 
 static bool alive(const Request &r) {
+#if WB_QR2_DIAGNOSTICS
+  return !cancelled.load() && onHotspot() && clockReady() &&
+         uint32_t(millis() - r.started) < exchangeMs;
+#else
   return !cancelled.load() && onHotspot() && clockReady() &&
          fresh(millis(), r.started, exchangeMs, r.generation,
                isCurrentBleGen(r.generation) ? r.generation : 0);
+#endif
 }
 
+#if !WB_QR2_DIAGNOSTICS
 // Mutually exclusive storage policies; never downgrade on read failure.
 struct Credentials {
   char magic[4], board[37], secret[44];
@@ -64,23 +72,49 @@ struct Credentials {
   }
 };
 
+#endif  // !WB_QR2_DIAGNOSTICS
+
+#if WB_IDENTITY_DIAGNOSTICS
+// Single-flight worker publishes these fields via phase, after resource sampling.
+static struct {
+  const char *stage;
+  uint32_t elapsedMs;
+  int error;
+} trustFailure;
+#define WB_TRUST_FAIL(stageName) do {               \
+  trustFailure.stage = stageName;                   \
+  trustFailure.elapsedMs = millis() - r.started;     \
+  return false;                                     \
+} while (0)
+#else
+#define WB_TRUST_FAIL(stageName) return false
+#endif
 static bool connectTrusted(NetworkClientSecure &client, const Request &r) {
-  if (!alive(r)) return false;
+  if (!alive(r)) WB_TRUST_FAIL("precheck");
   client.setCACert(ca);
   client.setHandshakeTimeout(4);
-  if (!client.connect(host, 8443, 2500) || !alive(r)) return false;
+  if (!client.connect(host, 8443, 2500)) {
+#if WB_IDENTITY_DIAGNOSTICS
+    char ignored[1];  // lastError requires a text buffer; retain only the number.
+    trustFailure.error = client.lastError(ignored, sizeof(ignored));
+#endif
+    WB_TRUST_FAIL("connect");
+  }
+  if (!alive(r)) WB_TRUST_FAIL("postcheck");
   uint8_t fingerprint[32];
   const auto *cert = client.getPeerCertificate();
   // The pinned DER fixes both validity endpoints. The bundled core does not
   // check the dates itself. CA validation and explicit IP SAN are also required.
-  if (!cert || !client.getFingerprintSHA256(fingerprint) ||
-      memcmp(fingerprint, leafHash, sizeof(leafHash))) return false;
+  if (!cert) WB_TRUST_FAIL("peer-cert");
+  if (!client.getFingerprintSHA256(fingerprint)) WB_TRUST_FAIL("fingerprint-read");
+  if (memcmp(fingerprint, leafHash, sizeof(leafHash))) WB_TRUST_FAIL("pin-mismatch");
   for (auto *san = &cert->subject_alt_names; san; san = san->next) {
     if (san->buf.tag == 0x87 && san->buf.len == sizeof(hotspotIp) &&
         !memcmp(san->buf.p, hotspotIp, sizeof(hotspotIp))) return true;
   }
-  return false;
+  WB_TRUST_FAIL("ip-san");
 }
+#undef WB_TRUST_FAIL
 
 static bool sendText(NetworkClientSecure &c, const char *s) {
   size_t len = strlen(s);
@@ -116,6 +150,7 @@ static bool trustedHealth(const Request &r) {
          receive(probe, r, body) && !strcmp(body, health);
 }
 
+#if !WB_QR2_DIAGNOSTICS
 static bool exchange(const Request &r, Result &result) {
   if (!trustedHealth(r)) return false;
   char body[193] = {};
@@ -137,4 +172,5 @@ static bool exchange(const Request &r, Result &result) {
   secureZero(body, sizeof(body));
   return ok;
 }
+#endif
 }  // namespace Identity
